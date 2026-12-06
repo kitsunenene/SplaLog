@@ -453,7 +453,10 @@ class MatchTracker:
             row = {k: v for k, v in self.match.items() if not k.startswith("_")}
             for note in self.team.apply(row, self.last_update):
                 say("判断", f"チームの人の名前を直しました: {note}")
-            say("試合確定", _summary(row))
+            why = {"次の試合が始まった": "次の試合が始まったので確定しました",
+                   "時間経過": f"結果の画面が終わって{int(self.flush_after)}秒たったので確定しました",
+                   "終了": "アプリを閉じるので確定しました"}.get(reason, reason)
+            say("試合確定", f"{_summary(row)}　({why})")
             who, arms = _team_list(row, _SIDES), _team_list(row, _WEAPONS)
             if who:
                 say("試合確定", f"　名前: {who}")
