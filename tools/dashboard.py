@@ -64,16 +64,31 @@ CALC_HDR = ["日時", "モード", "ルール", "ステージ", "勝敗", "キ�
             "古い順", "時", "曜日", "モード内の新しい順", "直近20の勝率", "プラベ会の始まり", "プラベ会の番号", "プラベ以外の新しい順",
             "自分", "味方1", "味方2", "味方3", "敵1", "敵2", "敵3", "敵4", "味方1ブキ", "味方2ブキ", "味方3ブキ", "敵1ブキ", "敵2ブキ", "敵3ブキ", "敵4ブキ"]
 CALCX_HDR = CALC_HDR + ["会の種類", "inkWave開催", "WAVEの始まり", "WAVE", "何戦目", "30分の枠", "会(表)", "会の種類(表)", "会の開始", "開催の基準日", "開催番号"]
-def _team_tag():
+def _team():
     from sheets import config
     try:
-        return str((config().get("team") or {}).get("tag") or "")
+        return config().get("team") or {}
     except Exception:
-        return ""
+        return {}
 
 
-TEAM_TAG = _team_tag()  # config.yaml の team: tag (チームのタグ)
-INK_TAG = f"*{TEAM_TAG[-2:]}_*" if TEAM_TAG else "*_*"  # 名前の「タグ_」。読み間違いで字が増えることもあるので、タグの最後の2字で緩く探す
+_T = _team()
+TEAM_TAG = str(_T.get("tag") or "")  # config.yaml の team: tag (チームのタグ)
+_SEP = str(_T.get("sep", "_") if _T.get("sep") is not None else "_")
+_AFTER = str(_T.get("tag_pos", "前")) in ("後", "後ろ", "after", "suffix")
+
+
+def _ink_tag():
+    """チームの人の名前を探すシートの式の型 (* は何でも)。読み間違いで字が増えることもあるので、名前に近い側のタグの2字で緩く探す"""
+    if not TEAM_TAG:
+        return "*_*"
+    sep = _SEP.replace("~", "~~").replace("*", "~*").replace("?", "~?")
+    if _AFTER:
+        return f"*{sep}{TEAM_TAG[:2]}*" if sep else f"*{TEAM_TAG[-2:]}"
+    return f"*{TEAM_TAG[-2:]}{sep}*" if sep else f"{TEAM_TAG[:2]}*"
+
+
+INK_TAG = _ink_tag()
 SES = 500  # 会の表の行数
 
 

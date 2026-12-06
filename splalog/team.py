@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 
 NAME_KEYS = ["name", "name_ally1", "name_ally2", "name_ally3",
              "name_enemy1", "name_enemy2", "name_enemy3", "name_enemy4"]
-_SPLIT = re.compile(r"^(.*?)[_.ー\-]+\.?(.+)$")
+SEP_CHARS = "_.ー-－・･★☆|/／~〜 　"  # タグと名前の区切りに使われやすい記号 (「_」は「.」に読み間違えられやすい)
 
 
 class TeamFixer:
@@ -21,21 +21,57 @@ class TeamFixer:
         self.members = [str(m) for m in cfg.get("members", [])]
         self.tag = str(cfg.get("tag", ""))
         self.other_tags = [str(t) for t in cfg.get("other_tags", [])]
+        self.sep = str(cfg.get("sep", "_") if cfg.get("sep") is not None else "_")  # 区切りの記号 ("" = 区切りなし)
+        self.tag_after = str(cfg.get("tag_pos", "前")) in ("後", "後ろ", "after", "suffix")  # タグが名前の後ろ
+        self.seps = SEP_CHARS + self.sep
 
     def _tag_like(self, tag: str) -> bool:
-        """読み間違えたタグ (ぜんンぽう / ぜぽぽう / んんう など) も「チームのタグ」とみなす"""
+        """読み間違えたタグ (いかぞンく / いぞぞく / んんく など) も「チームのタグ」とみなす"""
         if not self.tag or not tag or len(tag) > len(self.tag) + 2:
             return False
         if SequenceMatcher(None, self.tag, tag).ratio() >= 0.5:
             return True
-        return any(ch in tag for ch in self.tag[-2:])  # 最後の2文字 (ぽう) のどちらかが残っていれば
+        edge = self.tag[:2] if self.tag_after else self.tag[-2:]  # 名前に近い側の2文字のどちらかが残っていれば
+        return any(ch in tag for ch in edge)
+
+    def _known_tag(self, tag: str) -> bool:
+        return self._tag_like(tag) or any(SequenceMatcher(None, t, tag).ratio() >= 0.5 for t in self.other_tags)
+
+    def split(self, raw: str) -> tuple[str, str]:
+        """名前 → (タグ, 名前の本体)。タグに似た部分が前 (か後ろ) にある所で切る。見つからなければ ("", 全部)
+        名前の中の「ー」などで切ってしまわないように、切った片方がタグらしいときだけ切る"""
+        n = len(raw)
+        cuts = []
+        if self.sep:
+            for i, ch in enumerate(raw):
+                if ch in self.seps and 0 < i < n - 1:
+                    j = i
+                    while j < n and raw[j] in self.seps:
+                        j += 1
+                    if j < n:
+                        cuts.append((i, j))  # raw[:i] | 区切り raw[i:j] | raw[j:]
+        else:  # 区切りなし: タグの長さ ±1 の所で切ってみる
+            L = len(self.tag) or 1
+            for k in (L, L - 1, L + 1):
+                i = k if not self.tag_after else n - k
+                if 0 < i < n:
+                    cuts.append((i, i))
+        if self.tag_after:
+            cuts.reverse()  # 後ろから
+        for i, j in cuts:
+            tag, body = (raw[j:], raw[:i]) if self.tag_after else (raw[:i], raw[j:])
+            if self._known_tag(tag):
+                return tag, body
+        return "", raw
+
+    def join(self, tag: str, body: str) -> str:
+        return f"{body}{self.sep}{tag}" if self.tag_after else f"{tag}{self.sep}{body}"
 
     def fix(self, name: str) -> str:
         if not name or not self.members:
             return name
         raw = name.lstrip("?*").strip()
-        m = _SPLIT.match(raw)
-        tag, body = (m.group(1), m.group(2)) if m else ("", raw)
+        tag, body = self.split(raw)
         best = max(self.members, key=lambda x: SequenceMatcher(None, x, body).ratio())
         if body != best:
             close = SequenceMatcher(None, best, body).ratio() >= 0.75 and abs(len(body) - len(best)) <= 1
@@ -45,9 +81,9 @@ class TeamFixer:
             return best
         for t in self.other_tags:
             if SequenceMatcher(None, t, tag).ratio() >= 0.5:
-                return f"{t}_{best}"
+                return self.join(t, best)
         if self._tag_like(tag):
-            return f"{self.tag}_{best}"
+            return self.join(self.tag, best)
         return name
 
     def apply(self, row: dict, now: float | None = None) -> list[str]:
