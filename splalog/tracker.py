@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .profile import SceneReader, vote
+from .lamps import START_SEC
 from .vision import ROOT, imwrite
 
 
@@ -102,6 +103,7 @@ class MatchTracker:
         self.use_lamps = bool(m.get("lamps", True))
         self.lamp_reader = None
         self.lamp_log = None
+        self.close_after_names = False  # リザルト表を読んだ → 名前を読み終わったら確定する
         self._names = None  # 裏で名前を読んでいる途中のもの (スレッド, 読んだ値, 書き込む先の試合)
         self.last_self_weapon = None
         self.usual_weapons = self._usual_weapons(cfg)  # 自分が最近使ったブキ {ブキ: 回数}
@@ -154,6 +156,9 @@ class MatchTracker:
     def feed(self, frame, now: float | None = None) -> str | None:
         now = time.time() if now is None else now
         self._take_names(wait=0)
+        if self.close_after_names and self._names is None:
+            # リザルト表は結果の画面の最後 (Xマッチは表が出ない)。名前を読み終わったら、もう待たずに確定する
+            self._flush("リザルト表")
         scene = self._detect(frame, now)
 
         if self.active and scene is not self.active:
@@ -222,7 +227,13 @@ class MatchTracker:
                 self.lamp_log.add(self.lamp_reader, frame, now)
                 if had is None and self.lamp_log.t0 is not None:
                     say("試合中", "試合の画面です。イカランプで8人のブキを読んでいます")
-                    self._lamps_told = False
+                    self._lamps_told = self._lamps_early = False
+                if not getattr(self, "_lamps_early", True) and now - self.lamp_log.t0 > START_SEC:
+                    self._lamps_early = True
+                    if not self._lamps_told:
+                        left = sum(not self.lamp_log.decided(i) for i in range(8))
+                        say("試合中", f"開始{int(START_SEC)}秒の仮読み: {self._lamp_slots()}"
+                                     f"　(まだ決まっていない{left}人は、このあとも読みます)")
                 if not getattr(self, "_lamps_told", True) and all(self.lamp_log.decided(i) for i in range(8)):
                     self._lamps_told = True
                     say("試合中", f"8人のブキが分かりました: {self._lamp_weapons()}")
@@ -288,6 +299,7 @@ class MatchTracker:
         self.match.setdefault("_scenes", set()).add(scene.name)
         if scene.rows and self.best_frame is not None:
             self._start_names(scene, list(self.frames or [self.best_frame]), values)
+            self.close_after_names = True
         if scene.name == "personal" and self.best_frame is not None:
             self.match["_personal_frame"] = self.best_frame  # リザルト表が保存できなかった時のスクショ用 (メモリーに置くだけ)
         if scene.name in ("judge", "personal"):
@@ -353,6 +365,14 @@ class MatchTracker:
                 say("結果", "Xパワー: 計測中 (まだ数字は出ません)")
         else:
             say(name, str(v))
+
+    def _lamp_slots(self) -> str:
+        """ランプ8つの今の読み (読めていない所は「?」、まだ1回しか読めていない所は「(?)」付き)"""
+        log = self.lamp_log
+        def one(i):
+            w = log.best(i)
+            return "?" if w is None else (w if log.decided(i) else f"{w}(?)")
+        return " / ".join(f"{nm} " + ", ".join(one(i) for i in rng) for nm, rng in (("味方", range(0, 4)), ("敵", range(4, 8))))
 
     def _lamp_weapons(self) -> str:
         """試合中にイカランプで読めたブキ (左4つ = 味方、右4つ = 敵)"""
@@ -424,6 +444,7 @@ class MatchTracker:
             say("スクショ", "リザルト表が無かったので、代わりに自分の成績とイカランプの画面を保存しました: " + self.match["screenshot"])
 
     def _flush(self, reason: str):
+        self.close_after_names = False
         self._take_names(wait=60)
         if self.match.get("result"):
             self._save_fallback_shots()
@@ -453,7 +474,8 @@ class MatchTracker:
             row = {k: v for k, v in self.match.items() if not k.startswith("_")}
             for note in self.team.apply(row, self.last_update):
                 say("判断", f"チームの人の名前を直しました: {note}")
-            why = {"次の試合が始まった": "次の試合が始まったので確定しました",
+            why = {"リザルト表": "リザルト表を読み終えたので確定しました",
+                   "次の試合が始まった": "次の試合が始まったので確定しました",
                    "時間経過": f"結果の画面が終わって{int(self.flush_after)}秒たったので確定しました",
                    "終了": "アプリを閉じるので確定しました"}.get(reason, reason)
             say("試合確定", f"{_summary(row)}　({why})")
