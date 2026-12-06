@@ -1,0 +1,298 @@
+"""試合中の画面上のイカランプ (8人分のブキ) を読む
+
+左の4つが自分のチーム、右の4つが相手チーム。
+ランプの決まった位置に Sendou のブキの絵 (library/sendou/main-weapons) をカラーで重ね、
+絵の部分の色の差 + 「絵で隠れていない所はチーム色のはず」の差がいちばん小さいブキを選ぶ。
+  - ランプの列の大きさは、カウントの状況でチームごとに変わる (勝っている方が大きい)。
+    試合開始直後は同点なので決まった大きさ (約87.4px) → 開始 START_SEC 秒のあいだに決まった大きさで読む
+  - そこで決まらなかったランプだけ、そのあと大きさも探して読み続ける
+  - 自信のある読み (1位と2位の差が GAP 以上) だけを数えて、ランプごとに多数決
+  - ホコを持っている人のランプ (金色の魚) と、やられて×が付いたランプは読まない
+試合が終わったら:
+  - リザルト表で分からなかったブキを、そのチームのランプの読みで埋める
+  - リザルト表が読めなかった (スキップした) ときは、ランプの読みでブキを記録する
+位置はゲーム画面を 1920x1080 の基準配置 (capture.REF) にそろえた座標。
+"""
+from __future__ import annotations
+
+import json
+import threading
+import time
+from collections import Counter
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from .vision import ROOT, imread
+from .weaponsq import PARTNER
+
+OFF = [371, 288, 205, 122]  # 時計 (x=960) からの距離
+LX = [960 - o for o in OFF] + [960 + o for o in OFF[::-1]]
+CY, HW = 92, 50
+# 大きさ 1 倍のときの、ランプごとの絵の中心の横ずれ (録画4本の自動合わせと手合わせで確認)
+DXL = [-0.5, 0.1, 1.8, 2.2, -2.2, -1.3, 0.0, 0.6]
+DY = 0.3
+SIZES = (87, 88)          # 1 倍のときの絵の大きさ (87.4)
+HX, HY = 3, 4             # 決まった大きさで読むときに探すずれ (縦は録画ごとのずれ用)
+FREE_SIZES = range(78, 99)
+FREE_HX = 12
+HALF = 66
+GAP = 2.0                 # 1位と2位の差 (色の差の単位) がこれ以上の読みだけ数える
+MIN_SCORE = -60.0         # 1位でもこれより合っていなければ数えない (×や別の絵。画質の悪い録画は -50 ぐらいでも正しい)
+HOKO_SCORE = -30.0
+START_SEC = 10.0          # 試合開始 (試合の画面を最初に見た時刻) からこの秒数は決まった大きさで読む (録画4本で 330/330 正解)
+SENDOU = ROOT / "library" / "sendou"
+
+
+def _hue_dist(h, c):
+    d = np.abs(h - c)
+    return np.minimum(d, 180 - d)
+
+
+def in_match(f) -> bool:
+    """試合中の画面か (上の時計の黒い枠と白い数字があり、ランプが5つ以上光っている)"""
+    box = cv2.cvtColor(f[68:118, 900:1020], cv2.COLOR_BGR2GRAY)
+    dark, white = (box < 60).mean(), (box > 200).mean()
+    if not (dark > 0.68 and 0.08 < white < 0.25):
+        return False
+    return sum(lamp_alive(f, i) for i in range(8)) >= 5
+
+
+def lamp_alive(f, i) -> bool:
+    """チーム色で光っている (やられて×が付いていない)"""
+    cx = LX[i]
+    core = cv2.cvtColor(f[CY - 20:CY + 30, cx - 25:cx + 25], cv2.COLOR_BGR2HSV)
+    return (core[..., 1] > 110).mean() > 0.3
+
+
+class LampReader:
+    """Sendou の絵で、ランプのブキを読む"""
+
+    def __init__(self):
+        self.arts: dict[str, np.ndarray] = {}
+        self._t: dict = {}
+        self.reload()
+
+    def reload(self):
+        self.arts, self._t = {}, {}
+        names = json.loads((SENDOU / "weapons_ja.json").read_text(encoding="utf-8"))
+        for p in sorted((SENDOU / "main-weapons").iterdir()):
+            k = "MAIN_" + p.stem
+            if k not in names:
+                continue
+            try:
+                rgba = np.array(Image.open(p).convert("RGBA"))
+            except Exception:
+                continue
+            self.arts[names[k].replace("/", "／")] = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA).astype(np.float32)
+        h = imread(ROOT / "library" / "lamp_hoko.png")
+        if h is not None:
+            self.hoko_t = h[..., :3].astype(np.float32)
+            m = (h[..., 3] > 127).astype(np.float32)
+            self.hoko_w, self.hoko_n = np.dstack([m] * 3), float(m.sum())
+        else:
+            self.hoko_t = None
+
+    def tmpl(self, label: str, S: int):
+        k = (label, S)
+        if k not in self._t:
+            a = cv2.resize(self.arts[label], (S, S), interpolation=cv2.INTER_AREA)
+            t = (a[..., :3] * (a[..., 3:] / 255)).astype(np.float32)
+            w = (a[..., 3] > 100).astype(np.float32)
+            self._t[k] = (t, np.dstack([w] * 3), w, float(w.sum()))
+        return self._t[k]
+
+    @staticmethod
+    def region(f, i):
+        """ランプ i のまわり (132x132) と、チーム色のランプの形 L、その差 E"""
+        cx = int(round(LX[i] + DXL[i])); cy = int(round(CY + DY))
+        x0, y0 = cx - HALF, cy - HALF
+        reg = np.zeros((2 * HALF, 2 * HALF, 3), np.float32)
+        src = f[max(0, y0):y0 + 2 * HALF, max(0, x0):x0 + 2 * HALF]
+        reg[max(0, -y0):max(0, -y0) + src.shape[0], max(0, -x0):max(0, -x0) + src.shape[1]] = src
+        hsv = cv2.cvtColor(reg.astype(np.uint8), cv2.COLOR_BGR2HSV).astype(np.int32)
+        core = hsv[HALF - 20:HALF + 30, HALF - 25:HALF + 25]
+        sat = core[..., 1] > 110
+        if sat.sum() < 100:
+            return None
+        hue = int(np.median(core[..., 0][sat]))
+        team = ((_hue_dist(hsv[..., 0], hue) < 14) & (hsv[..., 1] > 90)).astype(np.uint8)
+        n, lab, st, _ = cv2.connectedComponentsWithStats(team)
+        k = lab[HALF, HALF] if lab[HALF, HALF] else (int(np.argmax(st[1:, 4])) + 1 if n > 1 else 0)
+        if k == 0:
+            return None
+        L = cv2.morphologyEx((lab == k).astype(np.uint8), cv2.MORPH_CLOSE, np.ones((25, 25), np.uint8)).astype(np.float32)
+        col = np.median(reg[(L > 0) & (team > 0)], axis=0).astype(np.float32)
+        E = ((reg - col) ** 2).sum(axis=2) * L
+        return reg, L, E, float(E.sum()), float(L.sum())
+
+    def _score(self, R, label, S, hx, hy) -> float:
+        reg, L, E, sumL, nL = R
+        t, w3, w, n = self.tmpl(label, S)
+        ax, ay = HALF - S // 2 - hx, HALF - S // 2 - hy
+        sub = (slice(ay, ay + S + 2 * hy), slice(ax, ax + S + 2 * hx))
+        a = np.nan_to_num(cv2.matchTemplate(reg[sub], t, cv2.TM_SQDIFF, mask=w3), nan=1e18, posinf=1e18)
+        b = cv2.matchTemplate(E[sub], w, cv2.TM_CCORR)
+        o = cv2.matchTemplate(L[sub], w, cv2.TM_CCORR)
+        cost = (a + (sumL - b)) / (3 * (n + (nL - o)))
+        return -float(np.sqrt(max(float(cost.min()), 0.0)))
+
+    def is_hoko(self, R) -> bool:
+        if self.hoko_t is None:
+            return False
+        reg = R[0]; p = HALF - 60
+        a = np.nan_to_num(cv2.matchTemplate(reg[p - HY:p + 120 + HY, p - HY:p + 120 + HY], self.hoko_t, cv2.TM_SQDIFF, mask=self.hoko_w), nan=1e18, posinf=1e18)
+        return -float(np.sqrt(a.min() / (3 * self.hoko_n))) > HOKO_SCORE
+
+    def read(self, f, i, free: bool = False) -> list[tuple[str, float]]:
+        """ランプ i の読み (合う順)。読めないとき (チーム色が無い・ホコ) は []
+        free=False: 決まった大きさ / free=True: 大きさも探す (列が大きく・小さくなっているとき)"""
+        R = self.region(f, i)
+        if R is None or self.is_hoko(R):
+            return []
+        labels = list(self.arts)
+        if not free:
+            sc = {l: max(self._score(R, l, S, HX, HY) for S in SIZES) for l in labels}
+        else:
+            s1 = {l: max(self._score(R, l, S, FREE_HX, HY) for S in (81, 87, 94)) for l in labels}
+            top = sorted(s1, key=lambda l: -s1[l])[:8]
+            sc = {l: max(self._score(R, l, S, FREE_HX, HY) for S in FREE_SIZES) for l in top}
+        return sorted(sc.items(), key=lambda kv: -kv[1])
+
+
+class LampLog:
+    """1試合ぶんのランプの読み (ランプごとに、自信のある読みの多数決)
+    読むのに 1コマ 1秒ほどかかるので、画面の処理を止めないよう裏のスレッドで読む (読んでいる間のコマは飛ばす)"""
+
+    def __init__(self):
+        self.votes = [Counter() for _ in range(8)]
+        self.n = [0] * 8
+        self.frames = 0
+        self.last = 0.0
+        self.t0: float | None = None
+        self.seen_at = 0.0  # 試合の画面を最後に見た時刻
+        self._busy = False
+        self._lock = threading.Lock()
+        self.shot = None  # 編成が分かるコマ (読めたランプがいちばん多かったコマ)。リザルト表が無い試合のスクショ用
+        self.shot_n = 0
+
+    def decided(self, i) -> bool:
+        return bool(self.votes[i]) and self.votes[i].most_common(1)[0][1] >= 2
+
+    def add(self, reader: LampReader, f, now: float, every: float = 1.0, late_every: float = 3.0, max_frames: int = 80):
+        if self.frames >= max_frames:
+            return
+        late = self.t0 is not None and now - self.t0 > START_SEC
+        if late and all(self.decided(i) for i in range(8)):
+            return
+        if self._busy or now - self.last < (late_every if late else every):
+            return
+        self.last = now
+        if not in_match(f):
+            return
+        self.seen_at = now
+        if self.t0 is None:
+            self.t0 = now
+        self.frames += 1
+        self._busy = True
+        threading.Thread(target=self._read, args=(reader, f.copy(), late), daemon=True).start()
+
+    def _read(self, reader: LampReader, f, late: bool):
+        got = 0
+        try:
+            for i in range(8):
+                if late and self.decided(i):
+                    continue
+                if not lamp_alive(f, i):
+                    continue
+                rk = reader.read(f, i, free=late)
+                if len(rk) < 2 or rk[0][1] < MIN_SCORE:
+                    continue
+                # スコープの有る無しの組 (リッター4K と 4Kスコープ など) はランプでは見分けにくいので、3位との差で自信を見る
+                second = 2 if PARTNER.get(rk[0][0]) == rk[1][0] and len(rk) > 2 else 1
+                if rk[0][1] - rk[second][1] < GAP:
+                    continue
+                with self._lock:
+                    self.votes[i][rk[0][0]] += 1
+                    self.n[i] += 1
+                got += 1
+            if got > self.shot_n:
+                self.shot, self.shot_n = f, got
+        except Exception as e:  # ランプの読み取りの失敗で記録を止めない
+            print(f"[ランプ] 失敗: {e}")
+        finally:
+            self._busy = False
+
+    def wait(self, timeout: float = 3.0):
+        """裏で読んでいる途中なら、終わるまで少し待つ (試合を確定する前に)"""
+        end = time.time() + timeout
+        while self._busy and time.time() < end:
+            time.sleep(0.05)
+
+    def avg(self, i) -> dict[str, float]:
+        with self._lock:
+            tot = sum(self.votes[i].values())
+            return {k: v / tot for k, v in self.votes[i].items()} if tot else {}
+
+    def best(self, i) -> str | None:
+        with self._lock:
+            return self.votes[i].most_common(1)[0][0] if self.votes[i] else None
+
+
+ALLY = ["weapon", "weapon_ally1", "weapon_ally2", "weapon_ally3"]
+ENEMY = ["weapon_enemy1", "weapon_enemy2", "weapon_enemy3", "weapon_enemy4"]
+
+
+def resolve(match: dict, log: LampLog | None, self_weapon: str | None = None, usual: dict | None = None) -> list[str]:
+    """試合の記録をランプの読みで補う。何をしたかのメモを返す
+    self_weapon: さっきの試合の自分のブキ / usual: 自分が最近使ったブキの回数 (どの味方ランプが自分か分からないとき用)"""
+    notes: list[str] = []
+    if log is None or log.frames == 0:
+        return notes
+    log.wait()
+    for keys, lamps, name in ((ALLY, range(0, 4), "味方"), (ENEMY, range(4, 8), "敵")):
+        preds = [log.best(i) for i in lamps if log.n[i]]
+        have = [match.get(k) for k in keys]
+        known = [w for w in have if w]
+        if name == "味方" and known == [have[0]] and have[0] in preds:
+            # 自分のブキだけ分かっている (リザルト中の自分の画面から) → ランプの残りの3つが味方
+            fill = list(preds)
+            fill.remove(have[0])
+            for k, w in zip(keys[1:], fill):
+                match[k] = w
+            notes.append(f"味方のブキをランプから記録: {fill} (自分 {have[0]} は自分の画面から)")
+            continue
+        if not known:
+            # リザルト表が読めなかった → ランプの読みで記録 (並びはランプの順)
+            fill = list(preds)
+            mine = None
+            if name == "味方":
+                if self_weapon and self_weapon in fill:
+                    mine = self_weapon
+                elif usual:  # さっきのブキが無い → 味方ランプの中で、自分がいちばんよく使っているブキ
+                    cands = [w for w in fill if usual.get(w)]
+                    if cands:
+                        mine = max(cands, key=lambda w: usual[w])
+                        notes.append(f"自分のブキは、よく使うブキから決めました: {mine} (最近 {usual[mine]} 回)")
+            if mine:
+                fill.remove(mine)
+                match["weapon"] = mine
+                targets = keys[1:]
+            else:
+                targets = keys[1:] if name == "味方" else keys
+            for k, w in zip(targets, fill):
+                match[k] = w
+            notes.append(f"{name}のブキをランプから記録: {fill}")
+            continue
+        missing = [k for k, w in zip(keys, have) if not w]
+        left = Counter(preds) - Counter(known)
+        if missing and len(missing) == sum(left.values()) == 1:
+            w = next(iter(left))
+            match[missing[0]] = w
+            notes.append(f"{name}の分からなかったブキをランプから補った: {w}")
+        if len(known) == 4:
+            odd = [w for w in known if w not in preds]
+            if odd and len(preds) == 4:
+                notes.append(f"{name}: リザルト表 {known} とランプ {preds} が食い違い ({odd})")
+    return notes

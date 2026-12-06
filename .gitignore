@@ -1,0 +1,21 @@
+# 秘密 (URL・合言葉・鍵) が入っている。中身を空にしたものを config.example.yaml / apps_script.example.gs として入れてある
+config.yaml
+apps_script.gs
+credentials.json
+
+# 環境・キャッシュ
+.venv/
+__pycache__/
+.claude/
+*.lnk
+
+# 一人ひとりの記録・名簿・名前のお手本・スクショ (アプリには入れない。各自が別の非公開リポジトリにバックアップする)
+アカウント/
+unknown/
+data/
+snaps/
+logs/
+test_video/
+資料/
+_片付け/
+*.bak*

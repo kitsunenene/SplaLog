@@ -1,0 +1,332 @@
+"""ゲーム自身の文字で作る「字の辞書」OCR
+
+名前の分かっているリザルト表の名前画像を1文字ずつに切り分けて辞書にし、
+初めて見る名前を1文字ずつ辞書と照合して文字列として読む。
+遊ぶほど辞書の字が増え、読める名前が増える。辞書にない字は「?」になる。
+"""
+from __future__ import annotations
+
+import pickle
+from collections import Counter
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from .vision import ROOT
+
+from . import account
+
+DICT_PATH = account.DIR / "library" / "glyphs.pkl"  # アカウントごとに覚える (両方のPCで書き換えても git でぶつからない)
+SEED_PATH = ROOT / "library" / "glyphs.pkl"  # 新しいアカウントは、ここ (メインで覚えた字) から始める
+# Sendou.ink のスキャナーが公開している名前の字のお手本 (sendou-ink/assets の scanner/v2/glyphs/scoreboard-names)
+SENDOU_ATLAS = ROOT / "library" / "sendou" / "scoreboard-names"
+SENDOU_SCALE, SENDOU_BASELINE = 0.96, 20  # こちらの名前画像に合わせる倍率と、行の中のベースラインの高さ
+# (倍率は tools/ocrlab で測って決めた。0.95〜0.97 で安定、0.975 からは急に悪くなる)
+NORM_H = 32  # 照合用に字の高さをそろえる
+# これより自信のない字は「?」にする (間違った字を書くより「?」のほうが直しやすい)
+MIN_SCORE = 0.93
+
+SMALL = set("ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ")
+# Switch のキーボードで名前に入力できる記号 (@ % \ ♡ ♥ ₽ ₩ は使えない)
+NARROW = set("。、・.,'!:;|`\"ilI¡´′°¹²³‘’‚'")          # 幅がとても狭い
+SYMBOLS = set("-!#$^&*()_~`=+{}|[]¥<>;:\"',.?/〜ヵヶ【】・※〃々仝〆"
+              "¿¡…“”„«»←→↑↓⇒⇔˜¢€£ƒ¤•"
+              "´×÷±∞√¬∀⊂⊃∴∵⌒µ№°′∂¹²³¼½¾♪♭♀♂○●◎□■◇◆△▲▽▼☆★©®™§¶†〒"
+              "ΑΒΓΔΕΖΗΘΙΚΛΜΝΞΟΠΡΣΤΥΦΧΨΩαβγδεζηθικλμνξοπρστυφχψω")
+NOT_ALLOWED = set("@%\♡♥₽₩")  # 名前に使えない
+
+
+# 名前によく使う字。それ以外 (∂ § · ヵ ヶ ギリシャ文字など) は、似た形のよく使う字に負けるよう少し減点する
+_HIRA = {chr(c) for c in range(0x3041, 0x3097)}
+_KATA = {chr(c) for c in range(0x30A1, 0x30FB)} - set("ヵヶ")
+COMMON = _HIRA | _KATA | set("ー〜～・。、!?_.-'()") | set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+RARE_PENALTY = 0.04
+# ゲームの字体で形がまったく同じ字の組。前後の字がひらがなかカタカナかで決める
+TWINS = {}
+for _a, _b in [("べ", "ベ"), ("ぺ", "ペ"), ("へ", "ヘ"), ("ー", "一"), ("カ", "力"), ("ロ", "口"), ("ニ", "二"),
+               ("エ", "工"), ("タ", "夕"), ("ト", "卜"), ("ハ", "八")]:
+    TWINS[_a], TWINS[_b] = _b, _a
+_KANJI_LOOKALIKE = set("一口力二工夕卜八")
+
+
+def _script(c: str) -> str:
+    return "h" if c in _HIRA else "k" if c in _KATA else "a" if c.isascii() else "x"
+
+
+def fix_twins(text: str) -> str:
+    """形が同じ字: 前後2字にひらがなが多ければひらがな、カタカナが多ければカタカナ。かなの間の漢字そっくりの字はかなにする"""
+    out = list(text)
+    for i, ch in enumerate(out):
+        if ch not in TWINS:
+            continue
+        near = [_script(x) for x in out[max(0, i - 2):i] + out[i + 1:i + 3] if x not in TWINS and x != "?"]
+        h, k = near.count("h"), near.count("k")
+        alt = TWINS[ch]
+        if (_script(alt) == "h" and h > k) or (_script(alt) == "k" and k > h):
+            out[i] = alt
+        elif ch in _KANJI_LOOKALIKE and (h or k):
+            out[i] = alt
+    return "".join(out)
+
+
+# 「ー」(伸ばし棒) と「-」(ハイフン) などはゲームの字ではほぼ同じ形。前後の字で決める
+DASHES = set("ー-－―‐一")
+
+
+def is_wide(c: str) -> bool:
+    return bool(c) and not c.isascii() and c not in DASHES and c != "?"
+
+
+def fix_dashes(text: str) -> str:
+    out = list(text)
+    for i, c in enumerate(out):
+        if c not in DASHES:
+            continue
+        prev = next((x for x in reversed(out[:i]) if x not in DASHES and x != "?"), "")
+        nxt = next((x for x in out[i + 1:] if x not in DASHES and x != "?"), "")
+        if is_wide(prev) or (not prev and is_wide(nxt)):
+            out[i] = "ー"  # かな・漢字のあと → 伸ばし棒
+        elif prev or nxt:
+            out[i] = "-"   # 英数字のあと → ハイフン
+    return "".join(out)
+
+
+def text_mask(img: np.ndarray) -> np.ndarray:
+    """白い文字 → True"""
+    g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    return g > 120
+
+
+# 文字の行の上端・下端 (リザルト表の名前欄の中での位置。固定にすると字の大きさの基準がそろう)
+LINE = (8, 32)
+
+
+def line_box(m: np.ndarray) -> tuple[int, int]:
+    return LINE
+
+
+def column_runs(m: np.ndarray) -> list[tuple[int, int]]:
+    """縦に見て文字のある列のかたまり [(x0, x1), ...]"""
+    cols = m.any(axis=0)
+    runs, start = [], None
+    for x, v in enumerate(list(cols) + [False]):
+        if v and start is None:
+            start = x
+        elif not v and start is not None:
+            if x - start >= 1:
+                runs.append((start, x))
+            start = None
+    return runs
+
+
+def expected_width(c: str, H: float) -> float:
+    if c in NARROW:
+        return 0.3 * H
+    if c in SMALL:
+        return 0.75 * H
+    if c.isascii():  # 英数字と半角記号
+        return 0.6 * H
+    if c in SYMBOLS:
+        return 0.7 * H
+    return 0.95 * H
+
+
+def glyph_image(gray: np.ndarray, x0: int, x1: int, top: int, bottom: int) -> np.ndarray:
+    """1文字ぶんを、行の高さを基準に NORM_H の高さへ (縦位置・大きさの情報を残す)。濃淡のまま"""
+    g = gray[top:bottom, x0:x1]
+    scale = NORM_H / max(1, bottom - top)
+    w = max(1, round((x1 - x0) * scale))
+    return cv2.resize(g, (w, NORM_H), interpolation=cv2.INTER_AREA)
+
+
+def glyph_score(a: np.ndarray, b: np.ndarray) -> float:
+    """2つの字の似ている度合い (0〜1)。幅が違いすぎれば別の字"""
+    wa, wb = a.shape[1], b.shape[1]
+    if max(wa, wb) > 1.45 * min(wa, wb) + 3:
+        return 0.0
+    # 上下左右に少しずらしながら、明るさの平均を引いて比べる (濁点や細い線の違いに強い)
+    w = max(wa, wb) + 4
+    pa = cv2.copyMakeBorder(a, 2, 2, 2, w - wa - 2, cv2.BORDER_CONSTANT, value=0).astype(np.float32)
+    bb = b.astype(np.float32)
+    if np.std(bb) < 1e-3 or np.std(pa) < 1e-3:
+        return 0.0
+    return float(np.nan_to_num(cv2.matchTemplate(pa, bb, cv2.TM_CCOEFF_NORMED).max()))
+
+
+def split_known(m: np.ndarray, text: str) -> list[tuple[int, int]] | None:
+    """答えの分かっている名前を、文字数ぴったりに切り分ける (列のかたまりをくっつけて文字にする)"""
+    runs = column_runs(m)
+    N, M = len(text), len(runs)
+    if M < N or N == 0:
+        return None
+    top, bottom = line_box(m)
+    H = bottom - top
+    INF = 1e18
+    # dp[i][j]: 先頭 i 文字に列のかたまり j 個を使ったときの最小コスト
+    dp = np.full((N + 1, M + 1), INF)
+    back = np.zeros((N + 1, M + 1), int)
+    dp[0][0] = 0
+    for i in range(1, N + 1):
+        e = expected_width(text[i - 1], H)
+        for j in range(i, M + 1):
+            for k in range(max(i - 1, j - 4), j):  # 1文字 = かたまり1〜4個
+                if dp[i - 1][k] >= INF:
+                    continue
+                x0, x1 = runs[k][0], runs[j - 1][1]
+                inner_gap = max((runs[t + 1][0] - runs[t][1]) for t in range(k, j - 1)) if j - k > 1 else 0
+                cost = ((x1 - x0 - e) / H) ** 2 + 0.5 * (inner_gap / H) ** 2
+                if dp[i - 1][k] + cost < dp[i][j]:
+                    dp[i][j] = dp[i - 1][k] + cost
+                    back[i][j] = k
+    if dp[N][M] >= INF:
+        return None
+    spans, j = [], M
+    for i in range(N, 0, -1):
+        k = back[i][j]
+        spans.append((runs[k][0], runs[j - 1][1]))
+        j = k
+    return spans[::-1]
+
+
+_SENDOU_CACHE: list | None = None
+
+
+def sendou_glyphs() -> list[tuple[str, np.ndarray]]:
+    """Sendou.ink の字のお手本を、glyph_image と同じ形にして返す (ファイルがなければ空)"""
+    global _SENDOU_CACHE
+    if _SENDOU_CACHE is not None:
+        return _SENDOU_CACHE
+    import json
+    out = []
+    png, js = SENDOU_ATLAS.with_suffix(".png"), SENDOU_ATLAS.with_suffix(".json")
+    if png.exists() and js.exists():
+        atlas = cv2.imdecode(np.fromfile(str(png), np.uint8), cv2.IMREAD_GRAYSCALE)
+        LT, LB = LINE
+        LH = LB - LT
+        for g in json.loads(js.read_text(encoding="utf-8"))["glyphs"]:
+            a = atlas[g["y"]:g["y"] + g["h"], g["x"]:g["x"] + g["w"]]
+            a = cv2.resize(a, None, fx=SENDOU_SCALE, fy=SENDOU_SCALE, interpolation=cv2.INTER_LINEAR)
+            line = np.zeros((LH + 20, a.shape[1]), np.uint8)
+            y0 = int(round(SENDOU_BASELINE - g["baseline"] * SENDOU_SCALE)) + 10
+            ya, yb = max(0, y0), min(line.shape[0], y0 + a.shape[0])
+            if yb <= ya:
+                continue
+            line[ya:yb] = a[ya - y0:yb - y0]
+            line = line[10:10 + LH]
+            cols = np.nonzero((line > 120).any(0))[0]
+            if not len(cols):
+                continue
+            line = line[:, cols[0]:cols[-1] + 1]
+            img = cv2.resize(line, (max(1, round(line.shape[1] * NORM_H / LH)), NORM_H), interpolation=cv2.INTER_AREA)
+            out.append((g["char"].replace("I", "l"), img))
+    _SENDOU_CACHE = out
+    return out
+
+
+class GlyphDict:
+    def __init__(self):
+        self.glyphs: list[tuple[str, np.ndarray]] = []  # 遊んで覚えた字 (glyphs.pkl に保存)
+        self.extra: list[tuple[str, np.ndarray]] = []   # Sendou.ink の字 (保存しない)
+
+    def add_name(self, img: np.ndarray, text: str) -> bool:
+        text = text.replace(" ", "").replace("　", "")  # 空白は字ではない
+        # このゲームの字体では大文字の I と小文字の l が同じ形 (縦棒だけ) なので、l として覚える
+        text = text.replace("I", "l")
+        m = text_mask(img)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        spans = split_known(m, text)
+        if spans is None:
+            return False
+        top, bottom = line_box(m)
+        for c, (x0, x1) in zip(text, spans):
+            g = glyph_image(gray, x0, x1, top, bottom)
+            # 同じ字でそっくりなものは増やさない
+            if any(ch == c and glyph_score(g, t) > 0.97 for ch, t in self.glyphs):
+                continue
+            self.glyphs.append((c, g))
+        return True
+
+    def best(self, g: np.ndarray) -> tuple[str, float, float]:
+        """→ (字, 字を決める点数, いちばん似たお手本の点数)。
+        字を決める点数では、めったに使わない字を RARE_PENALTY だけ減点する。区切り方はもとの点数で決める
+        (濁点だけ見直す・上位いくつかの平均で決める・両方向に比べる も試したが、良くならなかった)"""
+        best_c, best_s, raw = "?", 0.0, 0.0
+        for c, t in self.glyphs + self.extra:
+            s = glyph_score(g, t)
+            raw = max(raw, s)
+            if c not in COMMON and c not in TWINS:
+                s -= RARE_PENALTY
+            if s > best_s:
+                best_c, best_s = c, s
+        return best_c, best_s, raw
+
+    def read(self, img: np.ndarray, min_score: float = MIN_SCORE) -> tuple[str, float]:
+        """名前を読む。戻り値: (文字列, いちばん自信のない字のスコア)"""
+        m = text_mask(img)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+        runs = column_runs(m)
+        if not runs or not (self.glyphs or self.extra):
+            return "", 0.0
+        top, bottom = line_box(m)
+        M = len(runs)
+        INF = 1e18
+        dp = [INF] * (M + 1)
+        back: list = [None] * (M + 1)
+        dp[0] = 0.0
+        for j in range(1, M + 1):
+            for k in range(max(0, j - 4), j):
+                if dp[k] >= INF:
+                    continue
+                x0, x1 = runs[k][0], runs[j - 1][1]
+                if x1 - x0 > 1.6 * (bottom - top):
+                    continue  # 1文字にしては広すぎる
+                c, s, raw = self.best(glyph_image(gray, x0, x1, top, bottom))
+                cost = dp[k] + (1.0 - raw) - 0.05  # 字を少なくまとめすぎないよう、1文字ごとに少しおまけ
+                if cost < dp[j]:
+                    dp[j] = cost
+                    back[j] = (k, c, s)
+        out, scores, j = [], [], M
+        while j > 0:
+            k, c, s = back[j]
+            out.append(c if s >= min_score else "?")
+            scores.append(s)
+            j = k
+        return fix_dashes(fix_twins("".join(reversed(out)))), (min(scores) if scores else 0.0)
+
+    def read_many(self, imgs: list, min_score: float = MIN_SCORE) -> str:
+        """同じ名前を写した何枚かを読み、多数決する (たまたまの読み違いを減らす)"""
+        texts = [self.read(im, min_score)[0] for im in imgs]
+        texts = [t for t in texts if t]
+        if not texts:
+            return ""
+        top, n = Counter(texts).most_common(1)[0]
+        if n * 2 > len(texts):
+            return top  # 過半数が同じ文字列
+        # 字数がいちばん多く出たものの中で、1文字ずつ多数決 (「?」は他の字に負ける)
+        L = Counter(len(t) for t in texts).most_common(1)[0][0]
+        same = [t for t in texts if len(t) == L]
+        out = []
+        for i in range(L):
+            c = Counter(t[i] for t in same if t[i] != "?").most_common()
+            if not c:
+                out.append("?")
+            elif len(c) > 1 and c[0][1] == c[1][1]:
+                out.append("?")  # 票が割れた字は分からないことにする
+            else:
+                out.append(c[0][0])
+        return "".join(out)
+
+    def save(self, path: Path = DICT_PATH):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pickle.dump(self.glyphs, open(path, "wb"))
+
+    @classmethod
+    def load(cls, path: Path = DICT_PATH) -> "GlyphDict":
+        d = cls()
+        if not path.exists() and path == DICT_PATH and SEED_PATH.exists():
+            path = SEED_PATH
+        if path.exists():
+            d.glyphs = pickle.load(open(path, "rb"))
+        d.extra = sendou_glyphs()
+        return d

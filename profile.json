@@ -1,0 +1,387 @@
+{
+  "scenes": {
+    "start": {
+      "detect": {
+        "roi": [
+          900,
+          285,
+          120,
+          55
+        ],
+        "template": "templates/start.png",
+        "threshold": 0.72,
+        "pre": "white"
+      },
+      "starts_match": true,
+      "settle_frames": 6,
+      "fields": {
+        "rule": {
+          "kind": "label",
+          "roi": [
+            800,
+            395,
+            320,
+            240
+          ],
+          "pre": "white",
+          "library": "rule_big"
+        },
+        "stage": {
+          "kind": "label",
+          "roi": [
+            1450,
+            955,
+            420,
+            75
+          ],
+          "pre": "mask",
+          "threshold": 0.8,
+          "library": "stage_intro"
+        },
+        "members": {
+          "kind": "members",
+          "pre": "gray",
+          "library": "member_plate",
+          "left": [
+            [
+              95,
+              303,
+              390,
+              100
+            ],
+            [
+              95,
+              445,
+              390,
+              100
+            ],
+            [
+              95,
+              588,
+              390,
+              100
+            ],
+            [
+              95,
+              730,
+              390,
+              100
+            ]
+          ],
+          "right": [
+            [
+              1430,
+              303,
+              400,
+              100
+            ],
+            [
+              1430,
+              445,
+              400,
+              100
+            ],
+            [
+              1430,
+              588,
+              400,
+              100
+            ],
+            [
+              1430,
+              730,
+              400,
+              100
+            ]
+          ]
+        }
+      }
+    },
+    "judge": {
+      "detect": {
+        "roi": [
+          70,
+          70,
+          270,
+          90
+        ],
+        "templates": {
+          "WIN": "templates/judge_win.png",
+          "LOSE": "templates/judge_lose.png"
+        },
+        "threshold": 0.75,
+        "pre": "white",
+        "label_as": "result"
+      }
+    },
+    "scoreboard": {
+      "detect": {
+        "roi": [
+          940,
+          335,
+          125,
+          45
+        ],
+        "template": "templates/scoreboard.png",
+        "threshold": 0.7,
+        "pre": "gray"
+      },
+      "starts_match": false,
+      "save_screenshot": true,
+      "fields": {
+        "mode": {
+          "kind": "label",
+          "tight": true,
+          "roi": [
+            835,
+            64,
+            150,
+            34
+          ],
+          "pre": "gray",
+          "choices": "mode"
+        },
+        "rule_stage": {
+          "kind": "label_split",
+          "roi": [
+            835,
+            105,
+            560,
+            48
+          ],
+          "gap": 20,
+          "names": [
+            "rule",
+            "stage"
+          ],
+          "pre": "gray"
+        }
+      },
+      "rows": {
+        "ys": [
+          396,
+          459,
+          521,
+          583,
+          732,
+          795,
+          857,
+          919
+        ],
+        "self_probe": {
+          "roi": [
+            945,
+            10,
+            30,
+            30
+          ],
+          "color": [
+            31.6,
+            164.2,
+            148.4
+          ]
+        },
+        "columns": {
+          "weapon": {
+            "kind": "label",
+            "square": true,
+            "all_rows": true,
+            "roi": [
+              1030,
+              -5,
+              99,
+              59
+            ],
+            "library": "scoreboard.weapon_sq",
+            "threshold": 0.8
+          },
+          "name": {
+            "kind": "label",
+            "tight": true,
+            "all_rows": true,
+            "roi": [
+              1110,
+              4,
+              200,
+              42
+            ],
+            "pre": "gray",
+            "glyph_ocr": true
+          },
+          "paint": {
+            "kind": "number",
+            "roi": [
+              1305,
+              4,
+              110,
+              44
+            ]
+          },
+          "kill": {
+            "kind": "number",
+            "roi": [
+              1440,
+              24,
+              52,
+              30
+            ],
+            "parse": "last2"
+          },
+          "death": {
+            "kind": "number",
+            "roi": [
+              1505,
+              24,
+              52,
+              30
+            ],
+            "parse": "last2"
+          },
+          "special": {
+            "kind": "number",
+            "roi": [
+              1565,
+              24,
+              52,
+              30
+            ],
+            "parse": "last2"
+          }
+        }
+      },
+      "requires": {
+        "scene": "judge",
+        "within_sec": 150
+      }
+    },
+    "xpower": {
+      "detect": {
+        "roi": [
+          555,
+          563,
+          155,
+          45
+        ],
+        "template": "templates/xpower.png",
+        "threshold": 0.75,
+        "pre": "white"
+      },
+      "fields": {
+        "xp": {
+          "kind": "number",
+          "roi": [
+            760,
+            650,
+            410,
+            105
+          ],
+          "parse": "tenth"
+        }
+      },
+      "votes": 60,
+      "vote": "last",
+      "requires": {
+        "scene": "judge",
+        "within_sec": 300
+      }
+    },
+    "personal": {
+      "detect": {
+        "roi": [
+          868,
+          388,
+          152,
+          40
+        ],
+        "template": "templates/personal.png",
+        "threshold": 0.75,
+        "pre": "white"
+      },
+      "fields": {
+        "mode": {
+          "kind": "label",
+          "tight": true,
+          "roi": [
+            835,
+            64,
+            150,
+            34
+          ],
+          "pre": "gray",
+          "choices": "mode"
+        },
+        "rule_stage": {
+          "kind": "label_split",
+          "roi": [
+            835,
+            105,
+            560,
+            48
+          ],
+          "gap": 20,
+          "names": [
+            "rule",
+            "stage"
+          ],
+          "pre": "gray"
+        },
+        "paint": {
+          "kind": "number",
+          "roi": [
+            1320,
+            275,
+            110,
+            55
+          ]
+        },
+        "kill": {
+          "kind": "number",
+          "roi": [
+            1474,
+            302,
+            48,
+            30
+          ],
+          "parse": "last2"
+        },
+        "death": {
+          "kind": "number",
+          "roi": [
+            1548,
+            302,
+            48,
+            30
+          ],
+          "parse": "last2"
+        },
+        "special": {
+          "kind": "number",
+          "roi": [
+            1620,
+            302,
+            48,
+            30
+          ],
+          "parse": "last2"
+        },
+        "weapon": {
+          "kind": "label",
+          "square": 65,
+          "roi": [
+            983,
+            265,
+            85,
+            73
+          ],
+          "library": "scoreboard.weapon_sq",
+          "threshold": 0.8
+        }
+      },
+      "requires": {
+        "scene": "judge",
+        "within_sec": 150
+      },
+      "library_scene": "scoreboard"
+    }
+  }
+}

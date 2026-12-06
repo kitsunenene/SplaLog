@@ -1,0 +1,7 @@
+opencv-python>=4.8
+numpy
+pyyaml
+gspread>=6
+google-auth
+rapidocr_onnxruntime
+pygrabber

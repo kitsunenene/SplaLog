@@ -1,0 +1,351 @@
+"""試合の流れを追う状態機械
+
+フレームごとに「どの画面か」を判定し、画面が出ている間に数フレーム読んで多数決、
+画面が消えたら(または十分読めたら)その試合の記録に反映する。
+勝敗が分かった後、一定時間なにも来ないか次の試合が始まったら1試合として確定する。
+"""
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+from .profile import SceneReader, vote
+from .vision import ROOT, imwrite
+
+
+def last_stable(readings: list[dict]) -> dict:
+    """数字が動く演出のある画面 (Xパワー) 用: 最後に2回以上続けて同じだった値を使う"""
+    out = {}
+    for k in {k for r in readings for k in r}:
+        vals = [r.get(k) for r in readings]
+        out[k] = None
+        for i in range(len(vals) - 1, 0, -1):
+            if vals[i] is not None and vals[i] == vals[i - 1]:
+                out[k] = vals[i]
+                break
+    return out
+
+
+class MatchTracker:
+    def __init__(self, readers: list[SceneReader], cfg: dict, on_match, clock=None, on_progress=None):
+        self.readers = readers
+        m = cfg.get("match", {})
+        self.flush_after = float(m.get("flush_after_sec", 40))
+        self.cooldown = float(m.get("scene_cooldown_sec", 15))
+        self.votes = int(m.get("votes_per_scene", 5))
+        self.winner_on_top = bool(m.get("winner_on_top", True))
+        self.shot_dir = cfg.get("screenshot_dir", "auto") or ""  # 空 = 保存しない
+        if self.shot_dir == "auto":
+            from . import account
+            self.shot_dir = account.rel(account.DIR / "shots")
+        self.on_match = on_match
+        self.on_progress = on_progress  # 勝敗が出たあと、画面を読むたびに途中経過を渡す (シートに先に書く用)
+        from .team import TeamFixer
+        self.team = TeamFixer(cfg.get("team"))  # チームメンバーの名前の読み間違いを直す
+        # 時刻 → 日時。録画ファイルでは「録画開始 + 経過秒」にする
+        self.clock = clock or (lambda t: datetime.fromtimestamp(t))
+
+        self.match: dict = {}
+        self.last_update = 0.0
+        self.active: SceneReader | None = None
+        self.readings: list[dict] = []
+        self.seen = 0  # 今の画面が続いているフレーム数
+        self.best_frame = None
+        self.frames: list = []  # 今の画面で読んだフレーム (名前の多数決用)
+        self.committed_at: dict[str, float] = {}
+        self.status = "待機中"
+        # 試合中のイカランプ (8人分のブキ)。試合が始まってから勝敗が出るまで、数秒おきに読む
+        self.use_lamps = bool(m.get("lamps", True))
+        self.lamp_reader = None
+        self.lamp_log = None
+        self._names = None  # 裏で名前を読んでいる途中のもの (スレッド, 読んだ値, 書き込む先の試合)
+        self.last_self_weapon = None
+        self.usual_weapons = self._usual_weapons(cfg)  # 自分が最近使ったブキ {ブキ: 回数}
+        self.play_first = None  # 試合中の画面を最初に見た時刻
+        self.play_last = 0.0
+        self.play_checked = 0.0
+        # メモリープレイヤー (リプレイ) の目印。どれか1つでも見えたらリプレイ (表示を消すと右下は消え、左上も消せることがある)
+        #   左上: ピンクの再生マーク / 左下: 見ている人の名前 (薄い字) / 右下: 「⊕メニュー ⊖非表示」
+        # (ふつうの試合・ロビー・リザルトでは高くても 0.5 くらい、メモリープレイヤーでは 0.9〜1.0。録画で測った)
+        #   左下の名前は人によって違うので、アカウントのフォルダに memory_player_name.png があるときだけ使う
+        self.replay_detectors = []
+        from . import account
+        marks = [("左上", [95, 65, 84, 60], "templates/memory_player_icon.png", "gray"),
+                 ("右下", [1503, 977, 320, 61], "templates/memory_player.png", "mask")]
+        if (account.DIR / "memory_player_name.png").exists():
+            marks.insert(1, ("左下", [216, 1000, 240, 34], account.rel(account.DIR / "memory_player_name.png"), "gray"))
+        for name, roi, tpl, pre in marks:
+            try:
+                from .vision import SceneDetector
+                self.replay_detectors.append(SceneDetector(name, {
+                    "roi": roi, "template": tpl, "pre": pre, "threshold": 0.75, "search_pad": 24, "blur": 1.0}))
+            except Exception as e:
+                print(f"[メモリープレイヤー] 目印 ({name}) を読み込めません: {e}")
+        self.replay_checked = 0.0
+        self.replay_seen = -1e9  # 最後にメモリープレイヤーだと決めた時刻
+        self.replay_hits: list[float] = []  # 目印を見た時刻 (20秒以内に3回見たらメモリープレイヤー)
+
+    @staticmethod
+    def _usual_weapons(cfg: dict) -> dict:
+        """記録の CSV から、自分のブキを最近100試合ぶん数える (リザルト表が出なかった試合で、どの味方ランプが自分か決める用)"""
+        col = next((h for h, k in cfg.get("columns", {}).items() if k == "weapon"), None)
+        counts: dict = {}
+        if not col:
+            return counts
+        try:
+            from . import records
+            hdr, rows = records.load()  # アプリの記録も録画の記録も (日時順)
+        except OSError:
+            return counts
+        if col not in hdr:
+            return counts
+        i = hdr.index(col)
+        for r in rows[-100:]:
+            w = r[i] if i < len(r) else ""
+            if w:
+                counts[w] = counts.get(w, 0) + 1
+        return counts
+
+    # ---- 1フレーム処理 ----
+    def feed(self, frame, now: float | None = None) -> str | None:
+        now = time.time() if now is None else now
+        self._take_names(wait=0)
+        scene = self._detect(frame, now)
+
+        if self.active and scene is not self.active:
+            self._commit(now)
+        if scene:
+            if self.active is None:
+                self.active, self.readings, self.seen, self.frames = scene, [], 0, []
+                if scene.starts_match:
+                    self._flush("次の試合が始まった")
+                    self.match = {"datetime": self.clock(now).strftime("%Y-%m-%d %H:%M:%S"), "_t": now}
+                    self.lamp_log = None
+            self.seen += 1
+            votes = int(scene.spec.get("votes", self.votes))
+            if self.seen > scene.settle_frames and len(self.readings) < votes:
+                self.readings.append(scene.read(frame))
+                self.best_frame = frame
+                if scene.rows:
+                    self.frames.append(frame)
+            if len(self.readings) >= votes:
+                self._commit(now)
+
+        if self.replay_detectors and scene is None and now - self.replay_checked >= 1.0:
+            self.replay_checked = now
+            try:
+                if any(d.detect(frame) for d in self.replay_detectors):
+                    self.replay_hits = [t for t in self.replay_hits if now - t < 20] + [now]
+                if len(self.replay_hits) >= 3 and now - self.replay_hits[-1] < 1.5:
+                    if now - self.replay_seen > 30:
+                        print("[メモリープレイヤー] リプレイの画面です。この試合は記録しません")
+                    self.replay_seen = now
+                    if self.match:
+                        self.match["_replay"] = True
+            except Exception:
+                pass
+
+        if scene is None and now - self.play_checked >= 2.0:
+            # 試合中の画面 (上の時計とイカランプ) を見た最初の時刻 = 試合開始ごろ。
+            # 開始画面 (ルール紹介) を見逃しても、試合の開始時刻を記録できるようにする
+            self.play_checked = now
+            try:
+                from .lamps import in_match
+                if in_match(frame):
+                    if self.play_first is None or now - self.play_last > 60:
+                        self.play_first = now
+                    self.play_last = now
+            except Exception:
+                pass
+
+        if self.use_lamps and scene is None and not self.match.get("result"):
+            # 開始画面を見逃して試合がまだ無いときも読んでおく (あとで勝ち負けなどを読んで試合ができたら、その試合のランプになる)
+            try:
+                from .lamps import LampLog, LampReader
+                if self.lamp_reader is None:
+                    self.lamp_reader = LampReader()
+                if self.lamp_log is not None and not self.match and self.lamp_log.t0 is not None and now - self.lamp_log.seen_at > 120:
+                    self.lamp_log = None  # 試合の画面のあと、試合にならないまま2分たった (ロビーに戻った・観戦をやめた) → 捨てる
+                if self.lamp_log is None:
+                    self.lamp_log = LampLog()
+                self.lamp_log.add(self.lamp_reader, frame, now)
+            except Exception as e:  # ランプの読み取りの失敗で記録を止めない
+                print(f"[ランプ] 失敗: {e}")
+                self.use_lamps = False
+
+        if self.match.get("result") and now - self.last_update > self.flush_after:
+            self._flush("時間経過")
+        return scene.name if scene else None
+
+    def _detect(self, frame, now) -> SceneReader | None:
+        if self.active and self.active.detector.detect(frame):
+            return self.active
+        for r in self.readers:
+            if r is self.active:
+                continue
+            if now - self.committed_at.get(r.name, -1e9) < self.cooldown:
+                continue
+            if r.requires and not self._requirement_met(r, now):
+                continue
+            if r.detector.detect(frame):
+                return r
+        return None
+
+    def _requirement_met(self, r: SceneReader, now) -> bool:
+        """例: リザルト表は「試合終了画面のあと、まだ一度も読んでいない」ときだけ使う
+        (ロビーで前の試合のリザルトを開き直しても記録しない)"""
+        need = r.requires["scene"]
+        t_need = self.committed_at.get(need)
+        if t_need is None or now - t_need > float(r.requires.get("within_sec", 120)):
+            return False
+        return self.committed_at.get(r.name, -1e9) < t_need
+
+    def _commit(self, now):
+        scene, readings = self.active, self.readings
+        self.active, self.readings = None, []
+        if scene is None or not readings:
+            return
+        values = last_stable(readings) if scene.spec.get("vote") == "last" else vote(readings)
+        if scene.rows and values.get("_self_row") is None:
+            # 自分の行の矢印が無い = リザルト表ではない (よく似た別の画面)。なかったことにする
+            print(f"[{scene.name}] 自分の行が見つからないので無視しました")
+            return
+        self.committed_at[scene.name] = now
+        if not self.match:
+            # 開始画面を見逃した試合: 試合中の画面を最初に見た時刻から開始時刻を出す (ルール紹介はその約10秒前)
+            start = now
+            if self.play_first is not None and now - self.play_last < 120 and now - self.play_first < 900:
+                start = self.play_first - 10
+            self.match = {"datetime": self.clock(start).strftime("%Y-%m-%d %H:%M:%S"), "_t": now}
+            if now - self.replay_seen < 60:  # 開始画面なしで始まった試合の直前にリプレイの目印を見た
+                self.match["_replay"] = True
+        for k, v in values.items():
+            if v is not None:
+                self.match[k] = v
+        self.match.setdefault("_scenes", set()).add(scene.name)
+        if scene.rows and self.best_frame is not None:
+            self._start_names(scene, list(self.frames or [self.best_frame]), values)
+        if scene.name == "personal" and self.best_frame is not None:
+            self.match["_personal_frame"] = self.best_frame  # リザルト表が保存できなかった時のスクショ用 (メモリーに置くだけ)
+        # 自分の行の位置から勝敗を補完 (勝ったチームが上4行)
+        if self.winner_on_top and values.get("_self_row") is not None and not self.match.get("result"):
+            self.match["result"] = "WIN" if values["_self_row"] < 4 else "LOSE"
+        if scene.save_screenshot and self.shot_dir and self.best_frame is not None:
+            name = self.clock(now).strftime("%Y%m%d_%H%M%S") + f"_{scene.name}.jpg"
+            path = Path(self.shot_dir) / name
+            imwrite(ROOT / path, self.best_frame)
+            self.match["screenshot"] = str(path).replace("\\", "/")
+        self.last_update = now
+        shown = {k: v for k, v in values.items() if not k.startswith("_")}
+        self.status = f"{scene.name} を読んだ: {shown}"
+        print(f"[{scene.name}] {shown}")
+        if self.on_progress and self.match.get("result") and not self.match.get("_replay"):
+            try:
+                self.on_progress({k: v for k, v in self.match.items() if not k.startswith("_")})
+            except Exception as e:  # 途中経過の送信の失敗で記録を止めない
+                print(f"[途中経過] 失敗: {e}")
+
+    def _start_names(self, scene, frames, values):
+        """知らない名前を1文字ずつ読む (1回 10秒ほどかかる) のは裏のスレッドで。その間も次の画面 (XP など) を見られる"""
+        self._take_names(wait=60)  # 前のがまだなら待つ (ふつうは終わっている)
+        vals = dict(values)
+
+        def work():
+            try:
+                scene.post_read(frames, vals)
+            except Exception as e:  # 文字読み取りの失敗で記録を止めない
+                print(f"[文字読み取り] 失敗: {e}")
+
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        self._names = (t, vals, dict(values), self.match)
+
+    def _take_names(self, wait: float = 0):
+        """裏の名前読みが終わっていたら、読めた名前を試合に書き込む (wait 秒まで待つ)"""
+        if self._names is None:
+            return
+        t, vals, before, match = self._names
+        t.join(wait if wait > 0 else 0.0)
+        if t.is_alive():
+            if wait > 0:
+                print("[文字読み取り] 時間がかかりすぎたので、読めた分だけで記録します")
+            else:
+                return
+        self._names = None
+        got = {k: v for k, v in vals.items() if not k.startswith("_") and v not in (None, "") and v != before.get(k)}
+        if not got:
+            return
+        match.update(got)
+        print(f"[名前] 読めました: {got}")
+        if match is self.match and self.on_progress and match.get("result") and not match.get("_replay"):
+            try:
+                self.on_progress({k: v for k, v in match.items() if not k.startswith("_")})
+            except Exception as e:
+                print(f"[途中経過] 失敗: {e}")
+
+    def _save_fallback_shots(self):
+        """リザルト表のスクショが無い試合: 自分の成績の画面と、ランプの編成が分かるコマを保存する"""
+        if self.match.get("screenshot") or not self.shot_dir or self.match.get("_replay"):
+            return
+        try:
+            stamp = datetime.strptime(self.match["datetime"], "%Y-%m-%d %H:%M:%S").strftime("%Y%m%d_%H%M%S")
+        except Exception:
+            stamp = self.clock(time.time()).strftime("%Y%m%d_%H%M%S")
+        paths = []
+        for kind, img in (("personal", self.match.get("_personal_frame")),
+                          ("lamps", self.lamp_log.shot if self.lamp_log is not None else None)):
+            if img is None:
+                continue
+            path = Path(self.shot_dir) / f"{stamp}_{kind}.jpg"
+            try:
+                imwrite(ROOT / path, img)
+                paths.append(str(path).replace("\\", "/"))
+            except Exception as e:
+                print(f"[スクショ] 保存できません: {e}")
+        if paths:
+            self.match["screenshot"] = " ; ".join(paths)
+            print(f"[スクショ] リザルト表が無いので、代わりに保存しました: {self.match['screenshot']}")
+
+    def _flush(self, reason: str):
+        self._take_names(wait=60)
+        if self.match.get("result"):
+            self._save_fallback_shots()
+        if self.match.get("result") and self.lamp_log is not None:
+            try:
+                from .lamps import resolve
+                for note in resolve(self.match, self.lamp_log, self.last_self_weapon, self.usual_weapons):
+                    print(f"[ランプ] {note}")
+            except Exception as e:
+                print(f"[ランプ] 失敗: {e}")
+        self.lamp_log = None
+        self.play_first = None
+        if self.match.get("weapon") and not self.match.get("_replay"):
+            self.last_self_weapon = self.match["weapon"]
+            self.usual_weapons[self.match["weapon"]] = self.usual_weapons.get(self.match["weapon"], 0) + 1
+        if self.match.get("result") and self.match.get("_replay"):
+            print(f"=== メモリープレイヤーの映像なので記録しませんでした === {self.match.get('datetime')} {self.match.get('rule', '')} {self.match.get('stage', '')} {self.match.get('result')}")
+            self.status = "メモリープレイヤーの試合は記録しません"
+        elif self.match.get("result"):
+            if not ({"personal", "scoreboard"} & self.match.get("_scenes", set())):
+                # 勝ち負けは出たのに、自分の画面もリザルト表の自分の行も読めなかった = たぶん観戦。印を付けて記録する
+                self.match["mode"] = "観戦?" + (f" {self.match['mode']}" if self.match.get("mode") else "")
+                print("[観戦?] 自分のリザルト画面が読めなかったので、モードに「観戦?」と付けて記録します")
+            row = {k: v for k, v in self.match.items() if not k.startswith("_")}
+            for note in self.team.apply(row, self.last_update):
+                print(f"[名前] {note}")
+            print(f"=== 試合確定 ({reason}) === {row}")
+            self.on_match(row)
+            # 遊んでいる間に付けたラベルを次の試合から使えるように、辞書を読み込み直す
+            for r in self.readers:
+                r.reload_libraries()
+            if self.lamp_reader is not None:
+                self.lamp_reader.reload()
+            self.status = f"記録しました: {row.get('result')} {row.get('stage', '')}"
+        self.match = {}
+
+    def close(self):
+        if self.active:
+            self._commit(time.time())
+        self._flush("終了")
