@@ -46,6 +46,13 @@ def save_profile(p: dict) -> None:
     PROFILE_PATH.write_text(json.dumps(p, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+
+def _mtime(p):
+    try:
+        return p.stat().st_mtime_ns
+    except OSError:
+        return None
+
 class SceneReader:
     def __init__(self, name: str, spec: dict, me: str | None = None):
         self.name = name
@@ -78,10 +85,11 @@ class SceneReader:
         return self._libs[key]
 
     def reload_libraries(self):
+        """ラベル付けで増えたお手本を使えるようにする。中身が変わった辞書だけ読み直す"""
         for lib in self._libs.values():
-            lib.reload()
-        if hasattr(self, "_glyphs"):
-            del self._glyphs  # 字の辞書も次に使うとき読み直す
+            lib.reload_if_changed()
+        if hasattr(self, "_glyphs") and _mtime(self._glyphs_path) != self._glyphs_at:
+            del self._glyphs  # 字の辞書も、ほかで書き換えられていたら次に使うとき読み直す
 
     def _read_field(self, frame, field: str, fspec: dict, roi) -> dict:
         kind = fspec["kind"]
@@ -205,7 +213,10 @@ class SceneReader:
             if not fspec.get("glyph_ocr") or not slots:
                 continue
             if not hasattr(self, "_glyphs"):
+                from .glyphocr import DICT_PATH
+                self._glyphs_path = DICT_PATH
                 self._glyphs = GlyphDict.load()
+                self._glyphs_at = _mtime(DICT_PATH)
             gd = self._glyphs
             from .roster import get_roster
             roster = get_roster()
@@ -225,6 +236,7 @@ class SceneReader:
                 continue  # まとめて解析するとき (同時に何本も動かす) は辞書・名簿に書き込まない
             if learned:
                 gd.save()
+                self._glyphs_at = _mtime(self._glyphs_path)  # 自分で書いた分は読み直さなくてよい
             for key, _ in slots:
                 roster.seen(values.get(key))
             roster.save()

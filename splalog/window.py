@@ -21,7 +21,7 @@ _TAGS = [  # (正規表現, タグ) 上から順に、行に色を付ける
     (re.compile(r"^【スクショ】"), "shot"),
     (re.compile(r"^【スプシ】"), "sheet"),
     (re.compile(r"^【判断】"), "think"),
-    (re.compile(r"^【(試合開始|試合中|試合終了|結果|記録|リプレイ)】"), "scene"),
+    (re.compile(r"^【(試合開始|試合中|試合終了|結果|リプレイ)】"), "scene"),
 ]
 
 

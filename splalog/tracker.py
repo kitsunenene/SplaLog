@@ -40,6 +40,8 @@ def say(tag: str, msg: str):
 
 _SIDES = (("味方", ["name", "name_ally1", "name_ally2", "name_ally3"]),
           ("敵", ["name_enemy1", "name_enemy2", "name_enemy3", "name_enemy4"]))
+_SCENE_JA = {"start": "開始の画面", "judge": "勝ち負けの画面", "personal": "自分の成績の画面",
+             "scoreboard": "リザルト表", "xpower": "Xパワーの画面", "xp_measure": "Xパワー計測の画面"}
 _WEAPONS = (("味方", ["weapon", "weapon_ally1", "weapon_ally2", "weapon_ally3"]),
             ("敵", ["weapon_enemy1", "weapon_enemy2", "weapon_enemy3", "weapon_enemy4"]))
 
@@ -315,9 +317,9 @@ class MatchTracker:
         self._tell(scene.name, shown)
         if len(readings) > 1 and scene.name != "start":
             how = "最後に2回続けて同じだった値" if scene.spec.get("vote") == "last" else "多数決"
-            say("判断", f"この画面は {len(readings)} コマ読んで、{how}を使いました")
+            say("判断", f"{_SCENE_JA.get(scene.name, scene.name)}は {len(readings)} コマ読んで、{how}を使いました")
         elif len(readings) == 1:
-            say("判断", "この画面は1コマしか見えなかったので、そのコマの読みを使いました")
+            say("判断", f"{_SCENE_JA.get(scene.name, scene.name)}は1コマしか見えなかったので、そのコマの読みを使いました")
         if scene.name in ("judge", "personal") and fast_news:
             say("判断", f"このあと XP の画面が一瞬で消えることがあるので、{int(self.fast_window)}秒間は細かく (1秒15コマ) 見ます")
         if self.on_progress and self.match.get("result") and not self.match.get("_replay"):
@@ -434,7 +436,7 @@ class MatchTracker:
             try:
                 from .lamps import resolve
                 for note in resolve(self.match, self.lamp_log, self.last_self_weapon, self.usual_weapons):
-                    say("記録", note)
+                    say("判断", note)
             except Exception as e:
                 say("注意", f"イカランプのブキを使えませんでした: {e}")
         self.lamp_log = None
@@ -452,22 +454,20 @@ class MatchTracker:
                 say("注意", "自分の成績の画面が読めませんでした。観戦かもしれないので、モードに「観戦?」と付けて記録します")
             row = {k: v for k, v in self.match.items() if not k.startswith("_")}
             for note in self.team.apply(row, self.last_update):
-                say("記録", f"チームの人の名前を直しました: {note}")
+                say("判断", f"チームの人の名前を直しました: {note}")
             why = {"次の試合が始まった": "次の試合が始まったので",
                    "時間経過": f"結果の画面が終わって{int(self.flush_after)}秒たったので",
                    "終了": "アプリを閉じるので"}.get(reason, reason)
-            say("試合確定", f"{_summary(row)}　({why}記録します)")
+            say("試合確定", f"{_summary(row)}　({why}、この内容で CSV とスプシに書きます)")
             who, arms = _team_list(row, _SIDES), _team_list(row, _WEAPONS)
             if who:
-                say("記録", f"名前: {who}")
+                say("試合確定", f"　名前: {who}")
             if arms:
-                say("記録", f"ブキ: {arms}")
+                say("試合確定", f"　ブキ: {arms}")
             self.on_match(row)
             # 遊んでいる間に付けたラベルを次の試合から使えるように、辞書を読み込み直す
             for r in self.readers:
                 r.reload_libraries()
-            if self.lamp_reader is not None:
-                self.lamp_reader.reload()
             self.status = f"記録しました: {row.get('result')} {row.get('stage', '')}"
         if self.match.get("result") and reason != "終了":
             say("待機", "次の試合を待っています")

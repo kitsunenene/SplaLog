@@ -55,7 +55,14 @@ class SquareIconLibrary:
         self.unknown: list[np.ndarray] = []
         self.reload()
 
+    def reload_if_changed(self):
+        from .vision import dir_stamp
+        if dir_stamp(self.lib_dir) != self._stamp:
+            self.reload()
+
     def reload(self):
+        from .vision import dir_stamp
+        self._stamp = dir_stamp(self.lib_dir)
         self.samples, self.sendou, self.files = [], {}, []
         for p in sorted(self.lib_dir.glob("*/*.png")):
             im = imread(p)

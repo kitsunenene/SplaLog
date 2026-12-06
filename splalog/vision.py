@@ -113,6 +113,20 @@ class SceneDetector:
         return self.score(frame) >= self.threshold
 
 
+def dir_stamp(d) -> tuple:
+    """お手本フォルダの「印」: フォルダと、その中のラベルごとのフォルダの更新時刻。
+    ファイルを足す・消す・移すと変わるので、変わったときだけ読み直せばよい (中の画像を全部読むより ずっと速い)"""
+    out = []
+    try:
+        out.append(("", d.stat().st_mtime_ns))
+        for sub in d.iterdir():
+            if sub.is_dir():
+                out.append((sub.name, sub.stat().st_mtime_ns))
+    except OSError:
+        pass
+    return tuple(sorted(out))
+
+
 _BAD = set('<>:"/\|?*%')
 
 
@@ -147,7 +161,12 @@ class LabelLibrary:
         self.unknown: list[np.ndarray] = []
         self.reload()
 
+    def reload_if_changed(self):
+        if dir_stamp(self.lib_dir) != self._stamp:
+            self.reload()
+
     def reload(self):
+        self._stamp = dir_stamp(self.lib_dir)
         self.samples.clear()
         if self.lib_dir.exists():
             for p in sorted(self.lib_dir.glob("*/*.png")):

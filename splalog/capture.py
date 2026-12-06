@@ -57,6 +57,7 @@ class Source:
             raise RuntimeError(f"映像を開けません: {video or device}")
         self.frame_no = 0
         self.layout = LayoutNormalizer()
+        self._layout_at = -1e9
         if video:
             fixed = os.environ.get("SPLALOG_RECT")  # ゲーム画面の範囲を決め打ちする "x,y,w,h" (配信で小さく映っている録画など)
             if fixed:
@@ -115,8 +116,10 @@ class Source:
                 time.sleep(rest)
         if (frame.shape[1], frame.shape[0]) != self.size:
             frame = cv2.resize(frame, self.size, interpolation=cv2.INTER_AREA)
-        if not self.video:
-            self.layout.update(frame)  # 生の映像は見ながら範囲を更新
+        if not self.video and t - self._layout_at >= 1.0:
+            # 生の映像は見ながら範囲を更新。全体を見るので重い (1回 20ms ほど) → 1秒に1回だけ
+            self._layout_at = t
+            self.layout.update(frame)
         return self.layout.apply(frame), t
 
     def release(self):
