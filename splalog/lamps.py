@@ -220,7 +220,7 @@ class LampLog:
             if got > self.shot_n:
                 self.shot, self.shot_n = f, got
         except Exception as e:  # ランプの読み取りの失敗で記録を止めない
-            print(f"[ランプ] 失敗: {e}")
+            print(f"【注意】イカランプを読めませんでした: {e}")
         finally:
             self._busy = False
 
@@ -261,7 +261,7 @@ def resolve(match: dict, log: LampLog | None, self_weapon: str | None = None, us
             fill.remove(have[0])
             for k, w in zip(keys[1:], fill):
                 match[k] = w
-            notes.append(f"味方のブキをランプから記録: {fill} (自分 {have[0]} は自分の画面から)")
+            notes.append(f"リザルト表が無いので、味方のブキは試合中にイカランプで読んだものにします: {', '.join(fill)} (自分の {have[0]} は自分の成績の画面から)")
             continue
         if not known:
             # リザルト表が読めなかった → ランプの読みで記録 (並びはランプの順)
@@ -274,7 +274,7 @@ def resolve(match: dict, log: LampLog | None, self_weapon: str | None = None, us
                     cands = [w for w in fill if usual.get(w)]
                     if cands:
                         mine = max(cands, key=lambda w: usual[w])
-                        notes.append(f"自分のブキは、よく使うブキから決めました: {mine} (最近 {usual[mine]} 回)")
+                        notes.append(f"どのランプが自分か分からないので、よく使うブキから自分のブキを決めました: {mine} (最近 {usual[mine]} 回)")
             if mine:
                 fill.remove(mine)
                 match["weapon"] = mine
@@ -283,16 +283,16 @@ def resolve(match: dict, log: LampLog | None, self_weapon: str | None = None, us
                 targets = keys[1:] if name == "味方" else keys
             for k, w in zip(targets, fill):
                 match[k] = w
-            notes.append(f"{name}のブキをランプから記録: {fill}")
+            notes.append(f"リザルト表が無いので、{name}のブキは試合中にイカランプで読んだものにします: {', '.join(fill)}")
             continue
         missing = [k for k, w in zip(keys, have) if not w]
         left = Counter(preds) - Counter(known)
         if missing and len(missing) == sum(left.values()) == 1:
             w = next(iter(left))
             match[missing[0]] = w
-            notes.append(f"{name}の分からなかったブキをランプから補った: {w}")
+            notes.append(f"リザルト表で読めなかった{name}のブキ1つを、イカランプで読んだものにしました: {w}")
         if len(known) == 4:
             odd = [w for w in known if w not in preds]
             if odd and len(preds) == 4:
-                notes.append(f"{name}: リザルト表 {known} とランプ {preds} が食い違い ({odd})")
+                notes.append(f"{name}のブキがリザルト表とイカランプで違います (リザルト表のほうを記録します): 表 {', '.join(known)} / ランプ {', '.join(preds)}")
     return notes

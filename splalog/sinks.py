@@ -53,7 +53,7 @@ class SheetsSink:
             self.ws.append_row(list(columns.keys()), value_input_option="USER_ENTERED")
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._worker, daemon=True).start()
-        print(f"[Sheets] 接続OK: {sh.title} / {title}")
+        print(f"【スプシ】つながりました: {sh.title} / {title}")
 
     def write(self, match: dict):
         self.q.put(to_row(match, self.columns))
@@ -64,14 +64,14 @@ class SheetsSink:
             for attempt in range(6):
                 try:
                     self.ws.append_row(row, value_input_option="USER_ENTERED")
-                    print("[Sheets] 書き込みました")
+                    print("【スプシ】書き込みました")
                     break
                 except Exception as e:  # ネットワーク・API制限など
                     wait = 5 * 2 ** attempt
-                    print(f"[Sheets] 失敗 ({e}) → {wait}秒後に再送")
+                    print(f"【スプシ】送れませんでした ({e})。{wait}秒後にもう一度送ります")
                     time.sleep(wait)
             else:
-                print("[Sheets] あきらめました (CSVには残っています)")
+                print("【注意】スプシに送れませんでした。記録は手元のファイル (records.csv) に残っています")
 
     def flush(self, timeout: float = 20):
         end = time.time() + timeout
@@ -96,7 +96,7 @@ class AppsScriptSink:
             raise ValueError("config.yaml の google_sheets.apps_script_url が未設定です (README の手順を参照)")
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._worker, daemon=True).start()
-        print(f"[Sheets] Apps Script に送ります (シート: {self.sheet})")
+        print(f"【起動】スプシのシート「{self.sheet}」に書きます")
 
     def _post(self, payload: dict) -> str:
         data = self._json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -154,22 +154,22 @@ class AppsScriptSink:
                     except Exception as e:  # 上書きできなかったら、今までどおり書き足す (確定版だけ)
                         if not final:
                             raise
-                        print(f"[Sheets] 上書きできないので書き足します ({e})")
+                        print(f"【スプシ】仮に書いた行を上書きできないので、新しい行に書きます ({e})")
                         res = self.send(row)
                     if res.strip().startswith("ok"):
-                        print("[Sheets] 書き込みました" if final else "[Sheets] 途中経過を書きました (試合の確定待ち)")
+                        print("【スプシ】書き込みました" if final else "【スプシ】仮に書きました (試合が確定したら書き直します)")
                         break
-                    print(f"[Sheets] スクリプトが拒否しました: {res[:200]}")
+                    print(f"【注意】スプシのスクリプトに断られました (合言葉の違いなど): {res[:200]}")
                     break  # 合言葉違いなどは再送しても同じ
                 except Exception as e:
                     if not final:
-                        print(f"[Sheets] 途中経過を送れませんでした ({e}) — 確定したときにまた送ります")
+                        print(f"【スプシ】仮の書き込みを送れませんでした ({e})。試合が確定したときにまた送ります")
                         break
                     wait = 5 * 2 ** attempt
-                    print(f"[Sheets] 失敗 ({e}) → {wait}秒後に再送")
+                    print(f"【スプシ】送れませんでした ({e})。{wait}秒後にもう一度送ります")
                     time.sleep(wait)
             else:
-                print("[Sheets] あきらめました (CSVには残っています)")
+                print("【注意】スプシに送れませんでした。記録は手元のファイル (records.csv) に残っています")
             self.q.task_done()
 
     def flush(self, timeout: float = 30):

@@ -16,11 +16,12 @@ from .vision import ROOT
 MAX_LINES = 3000
 _SHOT = re.compile(r"[^\s;'\"]+\.(?:jpg|png)")
 _TAGS = [  # (正規表現, タグ) 上から順に、行に色を付ける
-    (re.compile(r"試合確定"), "match"),
-    (re.compile(r"失敗|できません|エラー|Traceback|止まりました"), "error"),
-    (re.compile(r"^\[(スクショ)\]"), "shot"),
-    (re.compile(r"^\[(シート|Sheets|途中経過)\]|書き込みました"), "sheet"),
-    (re.compile(r"^\[[^\]]+\]"), "scene"),
+    (re.compile(r"^【試合確定】"), "match"),
+    (re.compile(r"^【注意】|Traceback|Error"), "error"),
+    (re.compile(r"^【スクショ】"), "shot"),
+    (re.compile(r"^【スプシ】"), "sheet"),
+    (re.compile(r"^【判断】"), "think"),
+    (re.compile(r"^【(試合開始|試合中|試合終了|結果|記録|リプレイ)】"), "scene"),
 ]
 
 
@@ -86,6 +87,7 @@ class PreviewWindow:
         t.tag_configure("error", foreground="#ff7b72")
         t.tag_configure("sheet", foreground="#7ee2a8")
         t.tag_configure("shot", foreground="#d2a8ff")
+        t.tag_configure("think", foreground="#8b93a3")
         t.tag_configure("link", underline=True)
         t.tag_bind("link", "<Enter>", lambda e: t.configure(cursor="hand2"))
         t.tag_bind("link", "<Leave>", lambda e: t.configure(cursor="arrow"))

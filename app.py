@@ -193,7 +193,7 @@ def main():
 
     columns = cfg["columns"]
     from splalog import account, records
-    print(f"[アカウント] {account.NAME} ({account.rel(account.DIR)})")
+    print(f"【起動】アカウント: {account.NAME} (記録の場所: {account.rel(account.DIR)})")
     sinks = [CsvSink(args.csv or cfg.get("csv_path") or account.rel(records.PATH), columns)]
     gs = cfg.get("google_sheets", {})
     if gs.get("enabled") and not args.no_sheets:
@@ -203,14 +203,14 @@ def main():
             else:
                 sinks.append(SheetsSink(gs, columns))
         except Exception as e:
-            print(f"[Sheets] 接続できません: {e}\n  → CSVだけに記録します")
+            print(f"【注意】スプシにつながりません: {e}  → 手元のファイル (records.csv) にだけ記録します")
 
     def on_match(row):
         for s in sinks:
             try:
                 s.write(row)
             except Exception as e:
-                print(f"[書き込み失敗] {type(s).__name__}: {e}")
+                print(f"【注意】書き込めませんでした ({type(s).__name__}): {e}")
 
     def on_progress(row):  # 勝敗が出たら、確定を待たずにシートに書いておく (確定したら上書き)
         for s in sinks:
@@ -232,7 +232,7 @@ def main():
     src = Source(device=args.device or cap_cfg.get("device", "auto"), video=args.video,
                  width=cap_cfg.get("width", 1920), height=cap_cfg.get("height", 1080),
                  fps=cap_cfg.get("analyze_fps", 4), start_sec=args.start_sec)
-    print("開始しました (ウィンドウの × / Q キー / Ctrl+C で終了)")
+    print("【待機】見張りを始めました。試合が始まるのを待っています (止めるときはウィンドウの × か Q キー)")
     # 勝敗が出てからしばらくは速く見る (XP の画面は 0.1 秒ほどで消えることがある)
     slow_fps, fast_fps = float(cap_cfg.get("analyze_fps", 4)), float(cap_cfg.get("fast_fps", 15))
 
@@ -260,7 +260,7 @@ def main():
                     if key == "s":
                         p = ROOT / "snaps" / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".png")
                         imwrite(p, frame)
-                        print(f"保存: {p.relative_to(ROOT).as_posix()}")
+                        print(f"【スクショ】snaps に保存しました: {p.relative_to(ROOT).as_posix()}")
         except KeyboardInterrupt:
             pass
         except Exception:
@@ -273,7 +273,7 @@ def main():
             for s in sinks:
                 if hasattr(s, "flush"):
                     s.flush()
-            print("終了しました")
+            print("【終了】終了しました")
 
     if win is not None:
         win.run(run_loop)  # 窓を閉じるまで戻らない (映像の処理は別のスレッド)
