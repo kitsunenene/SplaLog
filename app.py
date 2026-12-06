@@ -24,7 +24,6 @@ from splalog.tracker import MatchTracker
 from splalog.vision import ROOT, imwrite
 
 
-WINDOW = "SplaLog"
 
 
 def setup_log():
@@ -185,6 +184,13 @@ def main():
             return
         print("(--preview なのでスクショ撮影用に起動します: S キーで snaps/ に保存)")
 
+    win = None
+    if args.preview:
+        # 映像とログを1つの窓に出す (print はファイル/黒い画面と、窓の両方に出る)
+        from splalog.window import PreviewWindow, Tee
+        win = PreviewWindow()
+        sys.stdout, sys.stderr = Tee(sys.stdout, win), Tee(sys.stderr, win)
+
     columns = cfg["columns"]
     from splalog import account, records
     print(f"[アカウント] {account.NAME} ({account.rel(account.DIR)})")
@@ -229,38 +235,50 @@ def main():
     print("開始しました (ウィンドウの × / Q キー / Ctrl+C で終了)")
     # 勝敗が出てからしばらくは速く見る (XP の画面は 0.1 秒ほどで消えることがある)
     slow_fps, fast_fps = float(cap_cfg.get("analyze_fps", 4)), float(cap_cfg.get("fast_fps", 15))
-    cur_fps = slow_fps
-    try:
-        for frame, t in src:
-            if args.until and t > args.until:
-                break
-            scene = tracker.feed(frame, t) if readers else None
-            want = fast_fps if t < tracker.fast_until else slow_fps
-            if want != cur_fps:
-                src.set_fps(want)
-                cur_fps = want
-            if args.preview:
-                cv2.imshow(WINDOW, draw_overlay(frame, readers, scene, tracker.status))
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), 27):
+
+    def run_loop():
+        cur_fps = slow_fps
+        try:
+            for frame, t in src:
+                if args.until and t > args.until:
                     break
-                # ウィンドウの × ボタンで閉じられたら終了する
-                if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
-                    break
-                if key == ord("s"):
-                    p = ROOT / "snaps" / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".png")
-                    imwrite(p, frame)
-                    print(f"保存: {p.relative_to(ROOT)}")
-    except KeyboardInterrupt:
-        pass
-    finally:
-        tracker.close()
-        src.release()
-        cv2.destroyAllWindows()
-        for s in sinks:
-            if hasattr(s, "flush"):
-                s.flush()
-    print("終了しました")
+                scene = tracker.feed(frame, t) if readers else None
+                want = fast_fps if t < tracker.fast_until else slow_fps
+                if want != cur_fps:
+                    src.set_fps(want)
+                    cur_fps = want
+                if win is not None:
+                    if win.closed:
+                        break
+                    win.show(draw_overlay(frame, readers, scene, tracker.status))
+                    key = ""
+                    while not win.keys.empty():
+                        key = win.keys.get_nowait() or key
+                    if key in ("q", ""):
+                        win.close()
+                        break
+                    if key == "s":
+                        p = ROOT / "snaps" / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".png")
+                        imwrite(p, frame)
+                        print(f"保存: {p.relative_to(ROOT).as_posix()}")
+        except KeyboardInterrupt:
+            pass
+        except Exception:
+            import traceback
+            traceback.print_exc()
+            raise
+        finally:
+            tracker.close()
+            src.release()
+            for s in sinks:
+                if hasattr(s, "flush"):
+                    s.flush()
+            print("終了しました")
+
+    if win is not None:
+        win.run(run_loop)  # 窓を閉じるまで戻らない (映像の処理は別のスレッド)
+    else:
+        run_loop()
 
 
 if __name__ == "__main__":
