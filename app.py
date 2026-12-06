@@ -227,11 +227,18 @@ def main():
                  width=cap_cfg.get("width", 1920), height=cap_cfg.get("height", 1080),
                  fps=cap_cfg.get("analyze_fps", 4), start_sec=args.start_sec)
     print("開始しました (ウィンドウの × / Q キー / Ctrl+C で終了)")
+    # 勝敗が出てからしばらくは速く見る (XP の画面は 0.1 秒ほどで消えることがある)
+    slow_fps, fast_fps = float(cap_cfg.get("analyze_fps", 4)), float(cap_cfg.get("fast_fps", 15))
+    cur_fps = slow_fps
     try:
         for frame, t in src:
             if args.until and t > args.until:
                 break
             scene = tracker.feed(frame, t) if readers else None
+            want = fast_fps if t < tracker.fast_until else slow_fps
+            if want != cur_fps:
+                src.set_fps(want)
+                cur_fps = want
             if args.preview:
                 cv2.imshow(WINDOW, draw_overlay(frame, readers, scene, tracker.status))
                 key = cv2.waitKey(1) & 0xFF

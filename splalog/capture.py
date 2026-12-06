@@ -82,6 +82,12 @@ class Source:
         self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         print(f"[映像] ゲーム画面の範囲: {self.layout.rect}")
 
+    def set_fps(self, fps: float):
+        """1秒に何フレーム見るかを変える (試合のすぐ後だけ速くする、など)"""
+        self.interval = 1.0 / max(0.5, fps)
+        if self.video:
+            self.step = max(1, round(self.vfps / fps))
+
     def __iter__(self):
         return self
 

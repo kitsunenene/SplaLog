@@ -7,6 +7,7 @@ capture:
   width: 1920
   height: 1080
   analyze_fps: 4       # 1秒に何フレーム解析するか (2〜6くらいで十分)
+  fast_fps: 15         # 勝敗が出てから40秒ほどは、すぐ消える XP の画面を見逃さないように速く見る
 
 google_sheets:
   enabled: true

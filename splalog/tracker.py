@@ -16,7 +16,8 @@ from .vision import ROOT, imwrite
 
 
 def last_stable(readings: list[dict]) -> dict:
-    """数字が動く演出のある画面 (Xパワー) 用: 最後に2回以上続けて同じだった値を使う"""
+    """数字が動く演出のある画面 (Xパワー) 用: 最後に2回以上続けて同じだった値を使う。
+    すぐ飛ばされて同じ値が2回続かなかったときは、最後に読めた値を使う (スクショも残すので、あとで確かめられる)"""
     out = {}
     for k in {k for r in readings for k in r}:
         vals = [r.get(k) for r in readings]
@@ -25,6 +26,10 @@ def last_stable(readings: list[dict]) -> dict:
             if vals[i] is not None and vals[i] == vals[i - 1]:
                 out[k] = vals[i]
                 break
+        else:
+            got = [v for v in vals if v is not None]
+            if got:
+                out[k] = got[-1]
     return out
 
 
@@ -53,6 +58,9 @@ class MatchTracker:
         self.readings: list[dict] = []
         self.seen = 0  # 今の画面が続いているフレーム数
         self.best_frame = None
+        self.good_frame = None  # 今の画面で、最後に値が読めたフレーム (スクショ用)
+        self.fast_until = 0.0  # この時刻までは速く見る (すぐ消える XP の画面を見逃さないため。app.py が見る)
+        self.fast_window = float(m.get("fast_after_result_sec", 40))
         self.frames: list = []  # 今の画面で読んだフレーム (名前の多数決用)
         self.committed_at: dict[str, float] = {}
         self.status = "待機中"
@@ -119,6 +127,7 @@ class MatchTracker:
         if scene:
             if self.active is None:
                 self.active, self.readings, self.seen, self.frames = scene, [], 0, []
+                self.good_frame = None
                 if scene.starts_match:
                     self._flush("次の試合が始まった")
                     self.match = {"datetime": self.clock(now).strftime("%Y-%m-%d %H:%M:%S"), "_t": now}
@@ -128,6 +137,8 @@ class MatchTracker:
             if self.seen > scene.settle_frames and len(self.readings) < votes:
                 self.readings.append(scene.read(frame))
                 self.best_frame = frame
+                if any(v is not None for k, v in self.readings[-1].items() if not k.startswith("_")):
+                    self.good_frame = frame
                 if scene.rows:
                     self.frames.append(frame)
             if len(self.readings) >= votes:
@@ -229,6 +240,18 @@ class MatchTracker:
             self._start_names(scene, list(self.frames or [self.best_frame]), values)
         if scene.name == "personal" and self.best_frame is not None:
             self.match["_personal_frame"] = self.best_frame  # リザルト表が保存できなかった時のスクショ用 (メモリーに置くだけ)
+        if scene.name in ("judge", "personal"):
+            self.fast_until = now + self.fast_window  # このあと XP の画面が一瞬だけ出ることがある
+        if scene.spec.get("keep_shot") and self.shot_dir:
+            # XP の画面など: リザルト表のスクショとは別に、いつも保存する (数字が読めたコマ。読めなければ最後のコマ)
+            img = self.good_frame if self.good_frame is not None else self.best_frame
+            if img is not None:
+                path = Path(self.shot_dir) / (self.clock(now).strftime("%Y%m%d_%H%M%S") + f"_{scene.name}.jpg")
+                try:
+                    imwrite(ROOT / path, img)
+                    self.match.setdefault("_more_shots", []).append(str(path).replace("\\", "/"))
+                except Exception as e:
+                    print(f"[スクショ] 保存できません: {e}")
         # 自分の行の位置から勝敗を補完 (勝ったチームが上4行)
         if self.winner_on_top and values.get("_self_row") is not None and not self.match.get("result"):
             self.match["result"] = "WIN" if values["_self_row"] < 4 else "LOSE"
@@ -312,6 +335,9 @@ class MatchTracker:
         self._take_names(wait=60)
         if self.match.get("result"):
             self._save_fallback_shots()
+            more = self.match.get("_more_shots")
+            if more:
+                self.match["screenshot"] = " ; ".join([s for s in [self.match.get("screenshot")] if s] + more)
         if self.match.get("result") and self.lamp_log is not None:
             try:
                 from .lamps import resolve

@@ -283,6 +283,40 @@
       "requires": {
         "scene": "judge",
         "within_sec": 300
+      },
+      "keep_shot": true
+    },
+    "xp_measure": {
+      "detect": {
+        "roi": [
+          924,
+          330,
+          58,
+          58
+        ],
+        "template": "templates/xp_measure.png",
+        "threshold": 0.75,
+        "pre": "gray",
+        "search_pad": 24
+      },
+      "fields": {
+        "xp": {
+          "kind": "number",
+          "roi": [
+            725,
+            585,
+            500,
+            135
+          ],
+          "parse": "tenth"
+        }
+      },
+      "votes": 60,
+      "vote": "last",
+      "keep_shot": true,
+      "requires": {
+        "scene": "judge",
+        "within_sec": 300
       }
     },
     "personal": {
