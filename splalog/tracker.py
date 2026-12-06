@@ -169,6 +169,8 @@ class MatchTracker:
             self.seen += 1
             votes = int(scene.spec.get("votes", self.votes))
             if self.seen > scene.settle_frames and len(self.readings) < votes:
+                if not self.readings:
+                    say("判定", f"{_SCENE_JA.get(scene.name, scene.name)} 判定中…")
                 self.readings.append(scene.read(frame))
                 self.best_frame = frame
                 if any(v is not None for k, v in self.readings[-1].items() if not k.startswith("_")):
@@ -263,8 +265,12 @@ class MatchTracker:
         values = last_stable(readings) if scene.spec.get("vote") == "last" else vote(readings)
         if scene.rows and values.get("_self_row") is None:
             # 自分の行の矢印が無い = リザルト表ではない (よく似た別の画面)。なかったことにする
-            say("注意", "リザルト表に似た別の画面だったので、読みませんでした")
+            say("判定", "リザルト表 判定やめ (自分の行の矢印が無い = よく似た別の画面でした)")
             return
+        n = len(readings)
+        how = "1コマしか見えなかったので、そのコマの読み" if n == 1 else (
+            f"{n}コマ読んで、最後に2回続けて同じだった値" if scene.spec.get("vote") == "last" else f"{n}コマ読んで多数決")
+        say("判定", f"{_SCENE_JA.get(scene.name, scene.name)} 判定完了 ({how})")
         self.committed_at[scene.name] = now
         fast_news = False
         if not self.match:
@@ -315,11 +321,6 @@ class MatchTracker:
         shown = {k: v for k, v in values.items() if not k.startswith("_")}
         self.status = f"{scene.name} を読んだ: {shown}"
         self._tell(scene.name, shown)
-        if len(readings) > 1 and scene.name != "start":
-            how = "最後に2回続けて同じだった値" if scene.spec.get("vote") == "last" else "多数決"
-            say("判断", f"{_SCENE_JA.get(scene.name, scene.name)}は {len(readings)} コマ読んで、{how}を使いました")
-        elif len(readings) == 1:
-            say("判断", f"{_SCENE_JA.get(scene.name, scene.name)}は1コマしか見えなかったので、そのコマの読みを使いました")
         if scene.name in ("judge", "personal") and fast_news:
             say("判断", f"このあと XP の画面が一瞬で消えることがあるので、{int(self.fast_window)}秒間は細かく (1秒15コマ) 見ます")
         if self.on_progress and self.match.get("result") and not self.match.get("_replay"):
