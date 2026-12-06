@@ -267,10 +267,7 @@ class MatchTracker:
             # 自分の行の矢印が無い = リザルト表ではない (よく似た別の画面)。なかったことにする
             say("判定", "リザルト表 判定やめ (自分の行の矢印が無い = よく似た別の画面でした)")
             return
-        n = len(readings)
-        how = "1コマしか見えなかったので、そのコマの読み" if n == 1 else (
-            f"{n}コマ読んで、最後に2回続けて同じだった値" if scene.spec.get("vote") == "last" else f"{n}コマ読んで多数決")
-        say("判定", f"{_SCENE_JA.get(scene.name, scene.name)} 判定完了 ({how})")
+        say("判定", f"{_SCENE_JA.get(scene.name, scene.name)} 判定完了")
         self.committed_at[scene.name] = now
         fast_news = False
         if not self.match:
@@ -456,10 +453,7 @@ class MatchTracker:
             row = {k: v for k, v in self.match.items() if not k.startswith("_")}
             for note in self.team.apply(row, self.last_update):
                 say("判断", f"チームの人の名前を直しました: {note}")
-            why = {"次の試合が始まった": "次の試合が始まったので",
-                   "時間経過": f"結果の画面が終わって{int(self.flush_after)}秒たったので",
-                   "終了": "アプリを閉じるので"}.get(reason, reason)
-            say("試合確定", f"{_summary(row)}　({why}、この内容で CSV とスプシに書きます)")
+            say("試合確定", _summary(row))
             who, arms = _team_list(row, _SIDES), _team_list(row, _WEAPONS)
             if who:
                 say("試合確定", f"　名前: {who}")
