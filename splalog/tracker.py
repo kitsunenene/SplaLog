@@ -139,6 +139,19 @@ class MatchTracker:
         self.flag_votes: list[tuple[float, str]] = []
         self.replay_checked = 0.0
         self.replay_seen = -1e9  # 最後にメモリープレイヤーだと決めた時刻
+        # メモリープレイヤーの試合一覧・「再生しますか?」の画面 (画面の真ん中なのでワイプで隠れにくい)。
+        # ボタン連打で一瞬しか映らないこともあるので、上の目印の補い
+        self.replay_menus = []
+        for name, roi, tpl, pre in (("一覧", [1220, 905, 200, 60], "templates/memory_player_list.png", "mask"),
+                                    ("再生の確認", [800, 195, 320, 65], "templates/memory_player_confirm.png", "gray")):
+            try:
+                from .vision import SceneDetector
+                self.replay_menus.append(SceneDetector(name, {"roi": roi, "template": tpl, "pre": pre,
+                                                              "threshold": 0.8, "search_pad": 24}))
+            except Exception as e:
+                say("注意", f"メモリープレイヤーの画面のお手本 ({name}) を読み込めません: {e}")
+        self.replay_menu_at = -1e9  # 最後にメモリープレイヤーの一覧・確認の画面を見た時刻
+        self.play_replay = False  # 今の試合中の画面は、メモリープレイヤーの一覧のすぐあとに始まった
         self.replay_hits: list[float] = []  # 目印を見た時刻 (20秒以内に3回見たらメモリープレイヤー)
 
     @staticmethod
@@ -181,6 +194,10 @@ class MatchTracker:
                     self._flush("次の試合が始まった")
                     self.match = {"datetime": self.clock(now).strftime("%Y-%m-%d %H:%M:%S"), "_t": now}
                     self.lamp_log = None
+                    if now - self.replay_menu_at < 10:
+                        # 本物の試合は一覧から抜けてマッチングするので、10秒では始まらない
+                        self.match["_replay"] = True
+                        say("リプレイ", "メモリープレイヤーの一覧のすぐあとに始まったので、リプレイの試合です。記録しません")
             self.seen += 1
             votes = int(scene.spec.get("votes", self.votes))
             if self.seen > scene.settle_frames and len(self.readings) < votes:
@@ -194,6 +211,22 @@ class MatchTracker:
                     self.frames.append(frame)
             if len(self.readings) >= votes:
                 self._commit(now)
+
+        if self.replay_menus and scene is None:
+            try:
+                if any(d.detect(frame) for d in self.replay_menus):
+                    if now - self.replay_menu_at > 30:
+                        say("リプレイ", "メモリープレイヤーの一覧の画面です。このあとすぐ始まる試合はリプレイとして扱います")
+                    self.replay_menu_at = now
+                    m = self.match
+                    if m and m.get("result") and not m.get("_replay")                             and not ({"personal", "scoreboard"} & m.get("_scenes", set())):
+                        # 勝ち負けのあと、自分の成績もリザルト表も出ないまま一覧に戻った = 今見ていたのはリプレイ
+                        # (本物の試合は、成績の画面を通ってロビーに戻る)
+                        m["_replay"] = True
+                        say("リプレイ", "勝ち負けのあと成績の画面を通らずにメモリープレイヤーの一覧に戻ったので、"
+                                       "今の試合はリプレイでした。記録しません")
+            except Exception:
+                pass
 
         if self.replay_detectors and scene is None and now - self.replay_checked >= 1.0:
             self.replay_checked = now
@@ -233,6 +266,7 @@ class MatchTracker:
                 if in_match(frame):
                     if self.play_first is None or now - self.play_last > 60:
                         self.play_first = now
+                        self.play_replay = now - self.replay_menu_at < 20  # 一覧のすぐあと = リプレイ
                     self.play_last = now
             except Exception:
                 pass
@@ -372,6 +406,9 @@ class MatchTracker:
         self.match = {"datetime": self.clock(start).strftime("%Y-%m-%d %H:%M:%S"), "_t": now}
         if now - self.replay_seen < 60:  # 開始画面なしで始まった試合の直前にリプレイの目印を見た
             self.match["_replay"] = True
+        if self.play_replay and self.play_first is not None and now - self.play_last < 120:
+            self.match["_replay"] = True  # 試合中の画面が、メモリープレイヤーの一覧のすぐあとに始まった
+            say("リプレイ", "メモリープレイヤーの一覧のすぐあとに始まった試合なので、リプレイとして扱います")
         if start != now:
             say("判断", f"開始の画面を見逃しました。試合中の画面を最初に見た時刻から、開始を {self.clock(start):%H:%M:%S} ごろとします")
         else:
