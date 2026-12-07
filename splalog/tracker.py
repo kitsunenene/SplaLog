@@ -191,7 +191,8 @@ class MatchTracker:
                 if any(d.detect(frame) for d in self.replay_detectors):
                     self.replay_hits = [t for t in self.replay_hits if now - t < 20] + [now]
                 if len(self.replay_hits) >= 3 and now - self.replay_hits[-1] < 1.5:
-                    if now - self.replay_seen > 30:
+                    # リプレイを続けて見たとき (前のリプレイから30秒以内) も、新しい試合なら知らせる
+                    if now - self.replay_seen > 30 or (self.match and not self.match.get("_replay")):
                         say("リプレイ", "メモリープレイヤー (リプレイ) の画面です。リプレイの試合は記録しません")
                     self.replay_seen = now
                     if self.match:
@@ -264,6 +265,10 @@ class MatchTracker:
         (ロビーで前の試合のリザルトを開き直しても記録しない)"""
         need = r.requires["scene"]
         t_need = self.committed_at.get(need)
+        if need == "judge" and self.play_first is not None and (t_need is None or self.play_last > t_need):
+            # 勝ち負けの画面 (左上の WIN/LOSE) をワイプなどで隠していて読めなかった:
+            # 試合中の画面を最後に見た時刻 (= 試合の終わりごろ) を代わりに使う
+            t_need = self.play_last
         if t_need is None or now - t_need > float(r.requires.get("within_sec", 120)):
             return False
         return self.committed_at.get(r.name, -1e9) < t_need
