@@ -90,6 +90,7 @@ class MatchTracker:
         self.match: dict = {}
         self.last_update = 0.0
         self.active: SceneReader | None = None
+        self.active_seen_at = -1e9  # 読んでいる画面を最後に見た時刻
         self.readings: list[dict] = []
         self.seen = 0  # 今の画面が続いているフレーム数
         self.best_frame = None
@@ -191,8 +192,12 @@ class MatchTracker:
         scene = self._detect(frame, now)
 
         if self.active and scene is not self.active:
-            self._commit(now)
+            # 1コマだけ見えなかったときは、まだ終わりにしない (Xパワーの画面は出てくる途中で
+            # 一瞬外れることがあり、そこで確定すると数字が増える前の値になる。一度確定した画面は読み直さない)
+            if scene is not None or now - self.active_seen_at >= 0.5:
+                self._commit(now)
         if scene:
+            self.active_seen_at = now
             if self.active is None:
                 self.active, self.readings, self.seen, self.frames = scene, [], 0, []
                 self.good_frame = None
@@ -354,9 +359,22 @@ class MatchTracker:
         flag = self.match.get("_flag_result")
         if scene.name == "judge" and flag and values.get("result") and values["result"] != flag:
             say("注意", f"ジャッジくんの旗 ({flag}) と勝ち負けの字 ({values['result']}) が違います。字のほうを記録します")
+        # 自分のキル・デスなどは「自分の成績の画面」の大きな字 (画面の真ん中) を優先する。
+        # リザルト表の自分の行は右下のワイプなどで隠れて読み違えることがあるので、足りない所を埋めるだけにする
+        from_personal = self.match.get("_from_personal", set())
+        differ = []
         for k, v in values.items():
-            if v is not None:
-                self.match[k] = v
+            if v is None:
+                continue
+            if scene.rows and k in from_personal and self.match.get(k) is not None:
+                if self.match[k] != v and not k.startswith("_"):
+                    differ.append(f"{k} {self.match[k]} (表では {v})")
+                continue
+            self.match[k] = v
+        if scene.name == "personal":
+            self.match["_from_personal"] = {k for k, v in values.items() if v is not None}
+        if differ:
+            say("注意", "リザルト表の自分の行が自分の成績の画面と違います。成績の画面のほうを使います: " + ", ".join(differ))
         self.match.setdefault("_scenes", set()).add(scene.name)
         if scene.rows and self.best_frame is not None:
             self._start_names(scene, list(self.frames or [self.best_frame]), values)
