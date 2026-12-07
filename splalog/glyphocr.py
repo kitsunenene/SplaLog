@@ -24,8 +24,16 @@ SENDOU_ATLAS = ROOT / "library" / "sendou" / "scoreboard-names"
 SENDOU_SCALE, SENDOU_BASELINE = 0.96, 20  # こちらの名前画像に合わせる倍率と、行の中のベースラインの高さ
 # (倍率は tools/ocrlab で測って決めた。0.95〜0.97 で安定、0.975 からは急に悪くなる)
 NORM_H = 32  # 照合用に字の高さをそろえる
+# ゲームの字体のフォントで、名札と同じ大きさ・画質に描いた字のお手本 (tools/font_glyphs.py で作る。フォント自体は配らない)
+# これがあれば名前はこれだけで読む (遊んで覚えた字・Sendou の字は使わない)。名札419人で 395人正しい (覚えた字+Sendou は 361人)
+FONT_GLYPHS_PATH = ROOT / "library" / "font_glyphs.pkl"
+# 描き方: 4倍で描いて縮める。大きさ20、縦は0.95倍 (ゲームの字はフォントより少し平たい)、基準線は行の上から28.5px、
+# ぼかし0.6。字が置かれる位置の端数で見え方が変わるので、横に 0.25px ずつずらした4通りを描く
+FONT_SIZE, FONT_SY, FONT_BASE, FONT_BLUR, FONT_PHASES = 20, 0.95, 28.5, 0.6, 4
 # これより自信のない字は「?」にする (間違った字を書くより「?」のほうが直しやすい)
-MIN_SCORE = 0.93
+MIN_SCORE = 0.91
+# 1つの字の見本はこの枚数まで。多すぎても読みは良くならず、遅くなるだけ (2026-12 に 30枚→10枚にしても読みは同じだった)
+MAX_PER_CHAR = 10
 
 SMALL = set("ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ")
 # Switch のキーボードで名前に入力できる記号 (@ % \ ♡ ♥ ₽ ₩ は使えない)
@@ -145,10 +153,11 @@ def glyph_score(a: np.ndarray, b: np.ndarray) -> float:
     wa, wb = a.shape[1], b.shape[1]
     if max(wa, wb) > 1.45 * min(wa, wb) + 3:
         return 0.0
-    # 上下左右に少しずらしながら、明るさの平均を引いて比べる (濁点や細い線の違いに強い)
-    w = max(wa, wb) + 4
-    pa = cv2.copyMakeBorder(a, 2, 2, 2, w - wa - 2, cv2.BORDER_CONSTANT, value=0).astype(np.float32)
-    bb = b.astype(np.float32)
+    # 上下左右に少しずらしながら、明るさの平均を引いて比べる (濁点や細い線の違いに強い)。
+    # 細い方も同じ幅まで黒で埋めて、はみ出した所も比べる (細い「.」が幅の広い「_」の中にはまって高い点になるのを防ぐ)
+    w = max(wa, wb)
+    pa = cv2.copyMakeBorder(a, 2, 2, 2, w - wa + 2, cv2.BORDER_CONSTANT, value=0).astype(np.float32)
+    bb = cv2.copyMakeBorder(b, 0, 0, 0, w - wb, cv2.BORDER_CONSTANT, value=0).astype(np.float32)
     if np.std(bb) < 1e-3 or np.std(pa) < 1e-3:
         return 0.0
     return float(np.nan_to_num(cv2.matchTemplate(pa, bb, cv2.TM_CCOEFF_NORMED).max()))
@@ -224,12 +233,73 @@ def sendou_glyphs() -> list[tuple[str, np.ndarray]]:
     return out
 
 
+def render_font_glyph(font, c: str, phase: int = 0) -> np.ndarray | None:
+    """フォントで1字を、名札の切り抜き (高さ42) と同じ大きさ・画質に描いて、glyph_image と同じ形にする。
+    font: PIL の ImageFont (大きさ FONT_SIZE*4)。phase: 横のずらし (1 = 0.25px)"""
+    from PIL import Image, ImageDraw
+    SS = 4
+    k = round(FONT_SIZE * SS)
+    W, H = 4 * k, round(42 * SS / FONT_SY)
+    im = Image.new("L", (W, H), 0)
+    # 縮めたあと基準線がちょうど FONT_BASE に来るように描く (半ピクセルの違いでも読みが落ちる)
+    ImageDraw.Draw(im).text((k + phase, FONT_BASE * SS / FONT_SY), c, fill=255, font=font, anchor="ls")
+    a = cv2.resize(np.array(im), (max(1, round(W / SS)), 42), interpolation=cv2.INTER_AREA)
+    if FONT_BLUR:
+        a = cv2.GaussianBlur(a, (0, 0), FONT_BLUR)
+    cols = np.nonzero((a[LINE[0]:LINE[1]] > 120).any(0))[0]
+    if not len(cols):
+        return None
+    return glyph_image(a, cols[0], cols[-1] + 1, *LINE)
+
+
+_FONT_CACHE: list | None = None
+
+
+def font_glyphs() -> list[tuple[str, np.ndarray]]:
+    """フォントで描いた字のお手本 (ファイルがなければ空)"""
+    global _FONT_CACHE
+    if _FONT_CACHE is None:
+        _FONT_CACHE = pickle.load(open(FONT_GLYPHS_PATH, "rb")) if FONT_GLYPHS_PATH.exists() else []
+    return _FONT_CACHE
+
+
+# 形がよく似ていて、全体で比べると取り違えやすい字の組。2つのお手本が違う所だけで比べ直す
+# (う と ラ: 2画目の書き始めが、う は下から丸く、ラ はまっすぐ)
+LOOKALIKE = {"う": "ラ", "ラ": "う"}
+
+
+def _pick_lookalike(g: np.ndarray, a: str, b: str, glyphs: list) -> str:
+    ta = next((t for c, t in glyphs if c == a), None)
+    tb = next((t for c, t in glyphs if c == b), None)
+    if ta is None or tb is None:
+        return a
+    w = max(ta.shape[1], tb.shape[1], g.shape[1])
+    pad = lambda x, k=0: cv2.copyMakeBorder(x.astype(np.float32), k, k, k, w - x.shape[1] + k, cv2.BORDER_CONSTANT, value=0)
+    ta, tb, gp = pad(ta), pad(tb), pad(g, 2)
+    mask = cv2.dilate((np.abs(ta - tb) > 60).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    if mask.sum() < 5:
+        return a
+
+    def corr(t):
+        best = -1.0
+        for dy in range(5):
+            for dx in range(5):
+                x, y = gp[dy:dy + t.shape[0], dx:dx + t.shape[1]][mask], t[mask]
+                x, y = x - x.mean(), y - y.mean()
+                best = max(best, float((x * y).sum() / (np.linalg.norm(x) * np.linalg.norm(y) + 1e-6)))
+        return best
+    return a if corr(ta) >= corr(tb) else b
+
+
 class GlyphDict:
     def __init__(self):
         self.glyphs: list[tuple[str, np.ndarray]] = []  # 遊んで覚えた字 (glyphs.pkl に保存)
-        self.extra: list[tuple[str, np.ndarray]] = []   # Sendou.ink の字 (保存しない)
+        self.extra: list[tuple[str, np.ndarray]] = []   # フォントで描いた字 (なければ Sendou.ink の字)。保存しない
+        self.use_learned = True  # 遊んで覚えた字も読むのに使うか (フォントの字があれば使わない)
 
     def add_name(self, img: np.ndarray, text: str) -> bool:
+        if not self.use_learned:
+            return False  # フォントの字で読むときは、もう字を覚えない
         text = text.replace(" ", "").replace("　", "")  # 空白は字ではない
         # このゲームの字体では大文字の I と小文字の l が同じ形 (縦棒だけ) なので、l として覚える
         text = text.replace("I", "l")
@@ -242,17 +312,18 @@ class GlyphDict:
         for c, (x0, x1) in zip(text, spans):
             g = glyph_image(gray, x0, x1, top, bottom)
             # 同じ字でそっくりなものは増やさない
-            if any(ch == c and glyph_score(g, t) > 0.97 for ch, t in self.glyphs):
+            same = [t for ch, t in self.glyphs if ch == c]
+            if len(same) >= MAX_PER_CHAR or any(glyph_score(g, t) > 0.97 for t in same):
                 continue
             self.glyphs.append((c, g))
         return True
 
     def best(self, g: np.ndarray) -> tuple[str, float, float]:
         """→ (字, 字を決める点数, いちばん似たお手本の点数)。
-        字を決める点数では、めったに使わない字を RARE_PENALTY だけ減点する。区切り方はもとの点数で決める
+        字を決める点数では、めったに使わない字を RARE_PENALTY だけ減点する
         (濁点だけ見直す・上位いくつかの平均で決める・両方向に比べる も試したが、良くならなかった)"""
         best_c, best_s, raw = "?", 0.0, 0.0
-        for c, t in self.glyphs + self.extra:
+        for c, t in (self.glyphs if self.use_learned else []) + self.extra:
             s = glyph_score(g, t)
             raw = max(raw, s)
             if c not in COMMON and c not in TWINS:
@@ -266,7 +337,7 @@ class GlyphDict:
         m = text_mask(img)
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
         runs = column_runs(m)
-        if not runs or not (self.glyphs or self.extra):
+        if not runs or not ((self.use_learned and self.glyphs) or self.extra):
             return "", 0.0
         top, bottom = line_box(m)
         M = len(runs)
@@ -281,14 +352,19 @@ class GlyphDict:
                 x0, x1 = runs[k][0], runs[j - 1][1]
                 if x1 - x0 > 1.6 * (bottom - top):
                     continue  # 1文字にしては広すぎる
-                c, s, raw = self.best(glyph_image(gray, x0, x1, top, bottom))
-                cost = dp[k] + (1.0 - raw) - 0.05  # 字を少なくまとめすぎないよう、1文字ごとに少しおまけ
+                g = glyph_image(gray, x0, x1, top, bottom)
+                c, s, raw = self.best(g)
+                # 区切り方は、めったに使わない字の減点を入れた点数で決める (「"」を「’」2つに分けない)。
+                # 字を少なくまとめすぎないよう、1文字ごとに少しおまけ (0.05 だと分けすぎるので 0.02)
+                cost = dp[k] + (1.0 - (s if self.extra and not self.use_learned else raw)) - 0.02
                 if cost < dp[j]:
                     dp[j] = cost
-                    back[j] = (k, c, s)
+                    back[j] = (k, c, s, g)
         out, scores, j = [], [], M
         while j > 0:
-            k, c, s = back[j]
+            k, c, s, g = back[j]
+            if c in LOOKALIKE and s >= min_score:
+                c = _pick_lookalike(g, c, LOOKALIKE[c], self.extra)
             out.append(c if s >= min_score else "?")
             scores.append(s)
             j = k
@@ -328,5 +404,9 @@ class GlyphDict:
             path = SEED_PATH
         if path.exists():
             d.glyphs = pickle.load(open(path, "rb"))
-        d.extra = sendou_glyphs()
+        d.extra = font_glyphs()
+        if d.extra:
+            d.use_learned = False
+        else:
+            d.extra = sendou_glyphs()
         return d
