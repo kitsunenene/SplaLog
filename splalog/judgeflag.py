@@ -25,6 +25,7 @@ LABEL_SELF = (165, 745, 260, 65)
 LABEL_ENEMY = (1445, 745, 280, 65)
 LABEL_PAD = 20
 LABEL_MIN = 0.45  # 2つとも、これ以上なら「試合の終わりの地図の画面」 (地図の画面では 0.53〜1.0、ほかの画面では 0.3 くらいまで)
+LABEL_ONE = 0.6  # 片方がワイプで隠れていても、もう片方がこれ以上なら地図の画面 (ほかの画面では片方だけでも 0.28 くらいまで)
 # 旗を探す範囲 (y0, y1, x0, x1)。左 = 自分のチーム側 / 右 = 相手のチーム側
 ZONE_SELF = (150, 780, 200, 960)
 ZONE_ENEMY = (150, 780, 960, 1800)
@@ -81,8 +82,9 @@ class JudgeFlag:
 
     def is_map_screen(self, frame) -> bool:
         """試合の終わりの地図の画面 (「自分のチーム」「相手のチーム」が出ている)"""
-        return (self._label(frame, LABEL_SELF, self.lab_self) >= LABEL_MIN
-                and self._label(frame, LABEL_ENEMY, self.lab_enemy) >= LABEL_MIN)
+        a = self._label(frame, LABEL_SELF, self.lab_self)
+        b = self._label(frame, LABEL_ENEMY, self.lab_enemy)
+        return min(a, b) >= LABEL_MIN or max(a, b) >= LABEL_ONE
 
     def _zone(self, wm, sat, zone) -> float:
         """その範囲でいちばん旗のマークらしい所の点数。まわりが旗の布でなければ 0"""
