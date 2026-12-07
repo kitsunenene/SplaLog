@@ -350,8 +350,8 @@ class GlyphDict:
                 if dp[k] >= INF:
                     continue
                 x0, x1 = runs[k][0], runs[j - 1][1]
-                if x1 - x0 > 1.6 * (bottom - top):
-                    continue  # 1文字にしては広すぎる
+                if x1 - x0 > 1.6 * (bottom - top) and j - k > 1:
+                    continue  # 1文字にしては広すぎる (1つの塊だけなら、広くても1字として読む。でないと最後まで区切れない)
                 g = glyph_image(gray, x0, x1, top, bottom)
                 c, s, raw = self.best(g)
                 # 区切り方は、めったに使わない字の減点を入れた点数で決める (「"」を「’」2つに分けない)。

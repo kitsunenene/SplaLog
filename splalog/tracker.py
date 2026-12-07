@@ -127,6 +127,16 @@ class MatchTracker:
                     "roi": roi, "template": tpl, "pre": pre, "threshold": 0.75, "search_pad": 24, "blur": 1.0}))
             except Exception as e:
                 say("注意", f"メモリープレイヤーの目印 ({name}) を読み込めません: {e}")
+        # ジャッジくんの旗 (試合の終わりの地図の画面)。左上の WIN/LOSE をワイプで隠していても勝ち負けが分かる
+        self.judge_flag = None
+        if m.get("judge_flag", True):
+            try:
+                from .judgeflag import JudgeFlag
+                self.judge_flag = JudgeFlag()
+            except Exception as e:
+                say("注意", f"ジャッジくんの旗のお手本を読み込めません: {e}")
+        self.flag_checked = 0.0
+        self.flag_votes: list[tuple[float, str]] = []
         self.replay_checked = 0.0
         self.replay_seen = -1e9  # 最後にメモリープレイヤーだと決めた時刻
         self.replay_hits: list[float] = []  # 目印を見た時刻 (20秒以内に3回見たらメモリープレイヤー)
@@ -200,6 +210,20 @@ class MatchTracker:
             except Exception:
                 pass
 
+        if self.judge_flag and scene is None and now - self.flag_checked >= 0.25 \
+                and now - self.committed_at.get("judge_flag", -1e9) > 60:
+            self.flag_checked = now
+            try:
+                r = self.judge_flag.read(frame)
+                if r:
+                    self.flag_votes = [(t, v) for t, v in self.flag_votes if now - t < 10] + [(now, r)]
+                    last = [v for _, v in self.flag_votes[-3:]]
+                    if len(last) == 3 and len(set(last)) == 1:
+                        self._flag_result(r, now)
+            except Exception as e:  # 旗の読み取りの失敗で記録を止めない
+                say("注意", f"ジャッジくんの旗を読めませんでした ({e})。この後は旗を使いません")
+                self.judge_flag = None
+
         if scene is None and now - self.play_checked >= 2.0:
             # 試合中の画面 (上の時計とイカランプ) を見た最初の時刻 = 試合開始ごろ。
             # 開始画面 (ルール紹介) を見逃しても、試合の開始時刻を記録できるようにする
@@ -265,10 +289,13 @@ class MatchTracker:
         (ロビーで前の試合のリザルトを開き直しても記録しない)"""
         need = r.requires["scene"]
         t_need = self.committed_at.get(need)
-        if need == "judge" and self.play_first is not None and (t_need is None or self.play_last > t_need):
+        if need == "judge":
             # 勝ち負けの画面 (左上の WIN/LOSE) をワイプなどで隠していて読めなかった:
-            # 試合中の画面を最後に見た時刻 (= 試合の終わりごろ) を代わりに使う
-            t_need = self.play_last
+            # ジャッジくんの旗を読んだ時刻か、試合中の画面を最後に見た時刻 (= 試合の終わりごろ) を代わりに使う
+            alt = [t for t in (self.committed_at.get("judge_flag"),
+                               self.play_last if self.play_first is not None else None) if t is not None]
+            if alt and (t_need is None or max(alt) > t_need):
+                t_need = max(alt)
         if t_need is None or now - t_need > float(r.requires.get("within_sec", 120)):
             return False
         return self.committed_at.get(r.name, -1e9) < t_need
@@ -286,18 +313,10 @@ class MatchTracker:
         say("判定", f"{_SCENE_JA.get(scene.name, scene.name)} 判定完了")
         self.committed_at[scene.name] = now
         fast_news = False
-        if not self.match:
-            # 開始画面を見逃した試合: 試合中の画面を最初に見た時刻から開始時刻を出す (ルール紹介はその約10秒前)
-            start = now
-            if self.play_first is not None and now - self.play_last < 120 and now - self.play_first < 900:
-                start = self.play_first - 10
-            self.match = {"datetime": self.clock(start).strftime("%Y-%m-%d %H:%M:%S"), "_t": now}
-            if now - self.replay_seen < 60:  # 開始画面なしで始まった試合の直前にリプレイの目印を見た
-                self.match["_replay"] = True
-            if start != now:
-                say("判断", f"開始の画面を見逃しました。試合中の画面を最初に見た時刻から、開始を {self.clock(start):%H:%M:%S} ごろとします")
-            else:
-                say("判断", "開始の画面を見逃しました。開始時刻は今の時刻にします")
+        self._ensure_match(now)
+        flag = self.match.get("_flag_result")
+        if scene.name == "judge" and flag and values.get("result") and values["result"] != flag:
+            say("注意", f"ジャッジくんの旗 ({flag}) と勝ち負けの字 ({values['result']}) が違います。字のほうを記録します")
         for k, v in values.items():
             if v is not None:
                 self.match[k] = v
@@ -341,6 +360,45 @@ class MatchTracker:
             try:
                 self.on_progress({k: v for k, v in self.match.items() if not k.startswith("_")})
             except Exception as e:  # 途中経過の送信の失敗で記録を止めない
+                say("注意", f"スプシに途中経過を送れませんでした: {e}")
+
+    def _ensure_match(self, now):
+        """開始画面を見逃した試合: 試合中の画面を最初に見た時刻から開始時刻を出す (ルール紹介はその約10秒前)"""
+        if self.match:
+            return
+        start = now
+        if self.play_first is not None and now - self.play_last < 120 and now - self.play_first < 900:
+            start = self.play_first - 10
+        self.match = {"datetime": self.clock(start).strftime("%Y-%m-%d %H:%M:%S"), "_t": now}
+        if now - self.replay_seen < 60:  # 開始画面なしで始まった試合の直前にリプレイの目印を見た
+            self.match["_replay"] = True
+        if start != now:
+            say("判断", f"開始の画面を見逃しました。試合中の画面を最初に見た時刻から、開始を {self.clock(start):%H:%M:%S} ごろとします")
+        else:
+            say("判断", "開始の画面を見逃しました。開始時刻は今の時刻にします")
+
+    def _flag_result(self, result: str, now):
+        """ジャッジくんの旗で勝ち負けが分かった (左上の WIN/LOSE の字より先に出る)"""
+        self.committed_at["judge_flag"] = now
+        self.flag_votes = []
+        self._ensure_match(now)
+        if self.match.get("result"):
+            return
+        self.match["result"] = self.match["_flag_result"] = result
+        side = "自分のチーム (左) 側のジャッジくん" if result == "WIN" else "相手のチーム (右) 側のコジャッジくん"
+        say("試合終了", f"{result}　({side}が旗を上げたので)")
+        got = self._lamp_weapons()
+        if got:
+            say("試合終了", f"試合中にイカランプで読んだブキ: {got}")
+        if now >= self.fast_until:
+            say("判断", f"このあと XP の画面が一瞬で消えることがあるので、{int(self.fast_window)}秒間は細かく (1秒15コマ) 見ます")
+        self.fast_until = now + self.fast_window
+        self.last_update = now
+        self.status = f"ジャッジくんの旗: {result}"
+        if self.on_progress and not self.match.get("_replay"):
+            try:
+                self.on_progress({k: v for k, v in self.match.items() if not k.startswith("_")})
+            except Exception as e:
                 say("注意", f"スプシに途中経過を送れませんでした: {e}")
 
     def _tell(self, name: str, v: dict):
