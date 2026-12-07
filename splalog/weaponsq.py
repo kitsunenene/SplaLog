@@ -33,6 +33,11 @@ SCOPE_PAIRS = [
     ("スプラチャージャーFRST", "スプラスコープFRST"),
 ]
 PARTNER = {a: b for a, b in SCOPE_PAIRS} | {b: a for a, b in SCOPE_PAIRS}
+# スコープが付く場所 (x0, x1, y0, y1)。53px の絵ではスコープは黒っぽく背景と見分けにくいので、Sendou の絵の差では場所が出ない。
+# この四角だけを、録画から切り抜いたお手本の平均と比べる (リッター4K の組: 見本36枚で 27 → 34枚正しい)。
+# カスタムもスコープの位置は同じ
+SCOPE_BOX = {frozenset(("リッター4K", "4Kスコープ")): (20, 38, 14, 24),
+             frozenset(("リッター4Kカスタム", "4Kスコープカスタム")): (20, 38, 14, 24)}
 
 
 def _gray(img: np.ndarray) -> np.ndarray:
@@ -76,6 +81,13 @@ class SquareIconLibrary:
             self.files.append(p.name)
             if p.name.startswith("sendou"):
                 self.sendou[lab] = g
+        # スコープの組: 録画から切り抜いたお手本の平均 (2枚以上あるとき)
+        self.real_mean = {}
+        for pair in SCOPE_BOX:
+            for lab in pair:
+                real = [g for (l, g), f in zip(self.samples, self.files) if l == lab and not f.startswith("sendou")]
+                if len(real) >= 2:
+                    self.real_mean[lab] = np.mean(real, 0)
         self.unknown = []
         if self.unk_dir.exists():
             for p in self.unk_dir.glob("*.png"):
@@ -108,7 +120,22 @@ class SquareIconLibrary:
         return out
 
     def _scope_pick(self, square: np.ndarray, a: str, b: str) -> str:
-        """スコープの組: Sendou の2枚の絵がはっきり違う場所だけで比べる"""
+        """スコープの組: スコープの場所が決めてあれば、そこだけを録画のお手本の平均と比べる。
+        なければ Sendou の2枚の絵がはっきり違う場所だけで比べる"""
+        box = SCOPE_BOX.get(frozenset((a, b)))
+        if box and a in self.real_mean and b in self.real_mean and square.shape == (SIZE, SIZE):
+            x0, x1, y0, y1 = box
+
+            def score(m):  # ±1px のずれは許す
+                best = -1.0
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        x = np.roll(np.roll(square, dy, 0), dx, 1)[y0:y1, x0:x1].ravel()
+                        y = m[y0:y1, x0:x1].ravel()
+                        x, y = x - x.mean(), y - y.mean()
+                        best = max(best, float((x * y).sum() / (np.linalg.norm(x) * np.linalg.norm(y) + 1e-6)))
+                return best
+            return a if score(self.real_mean[a]) >= score(self.real_mean[b]) else b
         ta, tb = self.sendou.get(a), self.sendou.get(b)
         if ta is None or tb is None:
             return a
