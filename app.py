@@ -36,6 +36,15 @@ def setup_log():
         print(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} 起動 =====")
 
 
+def yield_to_obs() -> None:
+    """PC が忙しいときは OBS やゲームの音を先にさせる (SplaLog の優先度を「通常以下」にする)"""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    k32 = ctypes.windll.kernel32
+    k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL_PRIORITY_CLASS
+
+
 def single_instance() -> bool:
     """同時に2つ起動しないようにする (2つ目はメッセージを出して終わる)"""
     if sys.platform != "win32":
@@ -177,6 +186,8 @@ def main():
         return sheets_tool(cfg, args.upload_csv, args.csv, args.sheet, args.start)
     if not args.video and not single_instance():  # ライブ記録は1つだけ (動画の解析はいくつでも同時にできる)
         return 0
+    if not args.video:
+        yield_to_obs()
     readers = build_readers(load_profile(), cfg.get("my_name") or None)
     if not readers:
         print("まだ画面の登録がありません。README の「初回セットアップ」を見て calibrate.py で登録してください。")

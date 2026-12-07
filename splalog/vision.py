@@ -317,6 +317,9 @@ def split_white(img: np.ndarray, gap: int = 20, thr: int = 170, pad: int = 2, da
     return out
 
 
+OCR_THREADS = 2  # 数字の読み取りに使うスレッドの数
+
+
 class NumberReader:
     """数字の読み取り (RapidOCR: pip だけで入る軽量OCR)"""
 
@@ -326,6 +329,20 @@ class NumberReader:
     def engine(cls):
         if cls._engine is None:
             from rapidocr_onnxruntime import RapidOCR
+            from rapidocr_onnxruntime.utils import infer_engine
+            make = infer_engine.OrtInferSession._init_sess_opts
+
+            def quiet(config):
+                # そのままだと読むたびに CPU を全部使い、読み終わっても空回りし続ける
+                # (配信中の OBS の音がブツブツ途切れる)。少しのスレッドで、空回りさせずに読む
+                opt = make(config)
+                opt.intra_op_num_threads = OCR_THREADS
+                opt.inter_op_num_threads = 1
+                opt.add_session_config_entry("session.intra_op.allow_spinning", "0")
+                opt.add_session_config_entry("session.inter_op.allow_spinning", "0")
+                return opt
+
+            infer_engine.OrtInferSession._init_sess_opts = staticmethod(quiet)
             cls._engine = RapidOCR()
         return cls._engine
 
