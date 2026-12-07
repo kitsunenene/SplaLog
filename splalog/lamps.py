@@ -41,6 +41,7 @@ HALF = 66
 GAP = 2.0                 # 1位と2位の差 (色の差の単位) がこれ以上の読みだけ数える
 MIN_SCORE = -60.0         # 1位でもこれより合っていなければ数えない (×や別の絵。画質の悪い録画は -50 ぐらいでも正しい)
 HOKO_SCORE = -30.0
+SOFT_MIN = 5              # 開始直後の「差が小さい1位」を使うのに必要な回数
 START_SEC = 10.0          # 試合開始 (試合の画面を最初に見た時刻) からこの秒数は決まった大きさで読む (録画4本で 330/330 正解)
 SENDOU = ROOT / "library" / "sendou"
 
@@ -165,28 +166,39 @@ class LampLog:
     """1試合ぶんのランプの読み (ランプごとに、自信のある読みの多数決)
     読むのに 1コマ 1秒ほどかかるので、画面の処理を止めないよう裏のスレッドで読む (読んでいる間のコマは飛ばす)"""
 
-    def __init__(self):
+    def __init__(self, fresh: bool = True):
+        # fresh: 開始の画面を見てから読み始めた (= 最初に見た試合の画面が本当の開始直後)。
+        # 途中から見始めたときは、ランプの大きさがもう変わっているかもしれないので、はじめから大きさも探す
+        self.fresh = fresh
         self.votes = [Counter() for _ in range(8)]
+        # 開始 START_SEC 秒の、差が小さくても1位だった読み (デコと無印など、小さな印だけ違う組は差が付きにくい)
+        self.soft = [Counter() for _ in range(8)]
         self.n = [0] * 8
         self.frames = 0
         self.last = 0.0
         self.t0: float | None = None
         self.seen_at = 0.0  # 試合の画面を最後に見た時刻
         self._busy = False
+        self._queue: list = []  # まだ読んでいないコマ
         self._lock = threading.Lock()
         self.shot = None  # 編成が分かるコマ (読めたランプがいちばん多かったコマ)。リザルト表が無い試合のスクショ用
         self.shot_n = 0
 
     def decided(self, i) -> bool:
-        return bool(self.votes[i]) and self.votes[i].most_common(1)[0][1] >= 2
+        if self.votes[i] and self.votes[i].most_common(1)[0][1] >= 2:
+            return True
+        # 開始直後に同じ1位が続いた (差は小さい) → あとの大きさの変わったランプより、こちらを信じる
+        return not self.votes[i] and self.best(i) is not None
 
     def add(self, reader: LampReader, f, now: float, every: float = 1.0, late_every: float = 3.0, max_frames: int = 80):
         if self.frames >= max_frames:
             return
-        late = self.t0 is not None and now - self.t0 > START_SEC
+        late = not self.fresh or (self.t0 is not None and now - self.t0 > START_SEC)
         if late and all(self.decided(i) for i in range(8)):
             return
-        if self._busy or now - self.last < (late_every if late else every):
+        # 開始 START_SEC 秒のコマは、読んでいる途中でも飛ばさずに取っておいて全部読む
+        # (ランプの大きさが決まっているのはこの間だけ。PC が遅くても、あとからでも読めば同じ結果になる)
+        if (late and self._busy) or now - self.last < (late_every if late else every):
             return
         self.last = now
         if not in_match(f):
@@ -195,8 +207,21 @@ class LampLog:
         if self.t0 is None:
             self.t0 = now
         self.frames += 1
-        self._busy = True
-        threading.Thread(target=self._read, args=(reader, f.copy(), late), daemon=True).start()
+        with self._lock:
+            self._queue.append((f.copy(), late))
+            if self._busy:
+                return
+            self._busy = True
+        threading.Thread(target=self._run, args=(reader,), daemon=True).start()
+
+    def _run(self, reader: LampReader):
+        while True:
+            with self._lock:
+                if not self._queue:
+                    self._busy = False
+                    return
+                f, late = self._queue.pop(0)
+            self._read(reader, f, late)
 
     def _read(self, reader: LampReader, f, late: bool):
         got = 0
@@ -204,11 +229,14 @@ class LampLog:
             for i in range(8):
                 if late and self.decided(i):
                     continue
-                if not lamp_alive(f, i):
-                    continue
+                if late and not lamp_alive(f, i):
+                    continue  # やられて×が付いている (開始直後はまだ誰もやられていないので、色の暗いブキの絵でも読む)
                 rk = reader.read(f, i, free=late)
                 if len(rk) < 2 or rk[0][1] < MIN_SCORE:
                     continue
+                if not late:
+                    with self._lock:
+                        self.soft[i][rk[0][0]] += 1
                 # スコープの有る無しの組 (リッター4K と 4Kスコープ など) はランプでは見分けにくいので、3位との差で自信を見る
                 second = 2 if PARTNER.get(rk[0][0]) == rk[1][0] and len(rk) > 2 else 1
                 if rk[0][1] - rk[second][1] < GAP:
@@ -221,8 +249,6 @@ class LampLog:
                 self.shot, self.shot_n = f, got
         except Exception as e:  # ランプの読み取りの失敗で記録を止めない
             print(f"【注意】イカランプを読めませんでした: {e}")
-        finally:
-            self._busy = False
 
     def wait(self, timeout: float = 3.0):
         """裏で読んでいる途中なら、終わるまで少し待つ (試合を確定する前に)"""
@@ -237,7 +263,18 @@ class LampLog:
 
     def best(self, i) -> str | None:
         with self._lock:
-            return self.votes[i].most_common(1)[0][0] if self.votes[i] else None
+            if self.votes[i]:
+                return self.votes[i].most_common(1)[0][0]
+            # 自信のある読みが1つも無い → 開始直後のコマで5回以上・8割以上同じ1位なら、それにする
+            if self.soft[i]:
+                w, k = self.soft[i].most_common(1)[0]
+                if k >= SOFT_MIN and k >= 0.8 * sum(self.soft[i].values()):
+                    return w
+            return None
+
+    def has(self, i) -> bool:
+        """ランプ i のブキが分かっている (記録に使える)"""
+        return self.best(i) is not None
 
 
 ALLY = ["weapon", "weapon_ally1", "weapon_ally2", "weapon_ally3"]
@@ -252,13 +289,15 @@ def resolve(match: dict, log: LampLog | None, self_weapon: str | None = None, us
         return notes
     log.wait()
     for keys, lamps, name in ((ALLY, range(0, 4), "味方"), (ENEMY, range(4, 8), "敵")):
-        preds = [log.best(i) for i in lamps if log.n[i]]
+        preds = [log.best(i) for i in lamps if log.has(i)]
         have = [match.get(k) for k in keys]
         known = [w for w in have if w]
-        if name == "味方" and known == [have[0]] and have[0] in preds:
+        if name == "味方" and known == [have[0]] and (have[0] in preds or len(preds) == 3):
             # 自分のブキだけ分かっている (リザルト中の自分の画面から) → ランプの残りの3つが味方
+            # (自分のランプが読めず、読めたのが3つだけのときは、その3つが味方)
             fill = list(preds)
-            fill.remove(have[0])
+            if have[0] in fill:
+                fill.remove(have[0])
             for k, w in zip(keys[1:], fill):
                 match[k] = w
             notes.append(f"リザルト表が無いので、味方のブキは試合中にイカランプで読んだものにします: {', '.join(fill)} (自分の {have[0]} は自分の成績の画面から)")

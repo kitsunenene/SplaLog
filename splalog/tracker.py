@@ -297,12 +297,16 @@ class MatchTracker:
                     self.lamp_log = None  # 試合の画面のあと、試合にならないまま2分たった (ロビーに戻った・観戦をやめた) → 捨てる
                     say("判断", "試合の画面のあと、勝ち負けが出ないまま2分たちました (ロビーに戻った・観戦をやめたなど)。読んだランプは使いません")
                 if self.lamp_log is None:
-                    self.lamp_log = LampLog()
+                    # 開始の画面を見てすぐ (60秒以内) なら、最初に見る試合の画面は本当の開始直後
+                    t = self.match.get("_t")
+                    self.lamp_log = LampLog(fresh=t is not None and now - t < 60 and not self.match.get("result"))
                 had = self.lamp_log.t0
                 self.lamp_log.add(self.lamp_reader, frame, now)
                 if had is None and self.lamp_log.t0 is not None:
-                    say("試合中", "試合の画面です。イカランプで8人のブキを読んでいます")
-                    self._lamps_told = self._lamps_early = False
+                    say("試合中", "試合の画面です。イカランプで8人のブキを読んでいます"
+                        + ("" if self.lamp_log.fresh else " (開始の画面を見ていないので、試合の途中かもしれません。ランプの大きさも探して読みます)"))
+                    self._lamps_told = False
+                    self._lamps_early = not self.lamp_log.fresh  # 途中から見始めたときは、開始直後の仮読みは無い
                 if not getattr(self, "_lamps_early", True) and now - self.lamp_log.t0 > START_SEC:
                     self._lamps_early = True
                     if not self._lamps_told:
@@ -497,7 +501,7 @@ class MatchTracker:
         log = self.lamp_log
         if log is None or not log.frames:
             return ""
-        side = [[log.best(i) for i in rng if log.n[i]] for rng in (range(0, 4), range(4, 8))]
+        side = [[log.best(i) for i in rng if log.has(i)] for rng in (range(0, 4), range(4, 8))]
         return " / ".join(f"{nm} " + ", ".join(ws) for nm, ws in zip(("味方", "敵"), side) if ws)
 
     def _start_names(self, scene, frames, values):
