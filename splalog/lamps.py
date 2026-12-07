@@ -25,7 +25,7 @@ import numpy as np
 from PIL import Image
 
 from .vision import ROOT, imread
-from .weaponsq import PARTNER
+from .weaponsq import PARTNER, SCOPE_PAIRS
 
 OFF = [371, 288, 205, 122]  # 時計 (x=960) からの距離
 LX = [960 - o for o in OFF] + [960 + o for o in OFF[::-1]]
@@ -41,6 +41,10 @@ HALF = 66
 GAP = 2.0                 # 1位と2位の差 (色の差の単位) がこれ以上の読みだけ数える
 MIN_SCORE = -60.0         # 1位でもこれより合っていなければ数えない (×や別の絵。画質の悪い録画は -50 ぐらいでも正しい)
 HOKO_SCORE = -30.0
+# スコープの有る無しの組 (無印 → スコープ付き)。ランプは地がチームの色なので、黒いスコープが見えるかで決選投票する
+SCOPED = dict(SCOPE_PAIRS)
+DARK_V = 0.75   # 地の色の明るさのこれ未満を「暗い」とする
+DARK_MIN = 0.15  # スコープの場所のうち暗い画素がこれ以上ならスコープ付き (録画で スコープ 0.2〜1.0 / 無印 0〜0.1)
 SOFT_MIN = 5              # 開始直後の「差が小さい1位」を使うのに必要な回数
 START_SEC = 10.0          # 試合開始 (試合の画面を最初に見た時刻) からこの秒数は決まった大きさで読む (録画4本で 330/330 正解)
 SENDOU = ROOT / "library" / "sendou"
@@ -139,6 +143,62 @@ class LampReader:
         cost = (a + (sumL - b)) / (3 * (n + (nL - o)))
         return -float(np.sqrt(max(float(cost.min()), 0.0)))
 
+    def _place(self, R, label, S, hx, hy) -> tuple[float, int, int]:
+        """_score と同じ比べ方で、絵がいちばん合う位置 (コスト, x, y)"""
+        reg, L, E, sumL, nL = R
+        t, w3, w, n = self.tmpl(label, S)
+        ax, ay = HALF - S // 2 - hx, HALF - S // 2 - hy
+        sub = (slice(ay, ay + S + 2 * hy), slice(ax, ax + S + 2 * hx))
+        a = np.nan_to_num(cv2.matchTemplate(reg[sub], t, cv2.TM_SQDIFF, mask=w3), nan=1e18, posinf=1e18)
+        b = cv2.matchTemplate(E[sub], w, cv2.TM_CCORR)
+        o = cv2.matchTemplate(L[sub], w, cv2.TM_CCORR)
+        cost = (a + (sumL - b)) / (3 * (n + (nL - o)))
+        _, _, mn, _ = cv2.minMaxLoc(cost)
+        return float(cost.min()), ax + mn[0], ay + mn[1]
+
+    def _scope_mask(self, plain: str, scoped: str, S: int) -> np.ndarray:
+        """スコープ付きの絵にだけある所 (= スコープ)。2枚の絵は1px ほどずれているので重ねてから引き、細い縁は消す"""
+        k = ("scope", plain, scoped, S)
+        if k not in self._t:
+            wp, ws = self.tmpl(plain, S)[2], self.tmpl(scoped, S)[2]
+            best = None
+            for dy in range(-3, 4):
+                for dx in range(-3, 4):
+                    sh = np.roll(np.roll(wp, dy, 0), dx, 1)
+                    d = int(((ws > 0) & (sh == 0)).sum())
+                    if best is None or d < best[0]:
+                        best = (d, sh)
+            sh = cv2.dilate(best[1], np.ones((3, 3), np.uint8))
+            D = ((ws > 0) & (sh == 0)).astype(np.uint8)
+            self._t[k] = cv2.morphologyEx(D, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
+        return self._t[k]
+
+    def scope_pick(self, f, i, plain: str, scoped: str, free: bool = False) -> str | None:
+        """スコープの有る無しの組の決選投票: スコープの場所に、チームの色よりはっきり暗い画素 (黒いスコープ) があるか"""
+        R = self.region(f, i)
+        if R is None:
+            return None
+        reg, L, E = R[0], R[1], R[2]
+        best = min(self._place(R, scoped, S, FREE_HX if free else HX, HY) + (S,) for S in (FREE_SIZES if free else SIZES))
+        _, x, y, S = best
+        core = self._scope_mask(plain, scoped, S)
+        ws = self.tmpl(scoped, S)[2]
+        patch = reg[y:y + S, x:x + S]
+        if patch.shape[:2] != (S, S):
+            return None
+        team = (L[y:y + S, x:x + S] > 0) & (ws == 0) & (E[y:y + S, x:x + S] < 900)
+        if team.sum() < 20:
+            return None
+        vt = float(np.max(np.median(patch[team], axis=0)))  # チームの色の明るさ
+        v = patch.max(axis=2)
+        dark = 0.0
+        for dy in range(-2, 3):  # ランプの絵は Sendou の絵と少しずれていることがある
+            for dx in range(-2, 3):
+                m = np.roll(np.roll(core, dy, 0), dx, 1)
+                if m.any():
+                    dark = max(dark, float((v[m] < DARK_V * vt).mean()))
+        return scoped if dark >= DARK_MIN else plain
+
     def is_hoko(self, R) -> bool:
         if self.hoko_t is None:
             return False
@@ -234,6 +294,11 @@ class LampLog:
                 rk = reader.read(f, i, free=late)
                 if len(rk) < 2 or rk[0][1] < MIN_SCORE:
                     continue
+                if PARTNER.get(rk[0][0]) == rk[1][0]:
+                    # スコープの有る無しの組が1位・2位 → スコープが見えるかで決める
+                    plain, scoped = (rk[0][0], rk[1][0]) if rk[0][0] in SCOPED else (rk[1][0], rk[0][0])
+                    if reader.scope_pick(f, i, plain, scoped, free=late) == rk[1][0]:
+                        rk = [rk[1], rk[0]] + rk[2:]
                 if not late:
                     with self._lock:
                         self.soft[i][rk[0][0]] += 1
