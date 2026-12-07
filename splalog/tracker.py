@@ -358,7 +358,6 @@ class MatchTracker:
             return
         say("判定", f"{_SCENE_JA.get(scene.name, scene.name)} 判定完了")
         self.committed_at[scene.name] = now
-        fast_news = False
         self._ensure_match(now)
         flag = self.match.get("_flag_result")
         if scene.name == "judge" and flag and values.get("result") and values["result"] != flag:
@@ -386,7 +385,6 @@ class MatchTracker:
         if scene.name == "personal" and self.best_frame is not None:
             self.match["_personal_frame"] = self.best_frame  # リザルト表が保存できなかった時のスクショ用 (メモリーに置くだけ)
         if scene.name in ("judge", "personal"):
-            fast_news = now >= self.fast_until
             self.fast_until = now + self.fast_window  # このあと XP の画面が一瞬だけ出ることがある
         if scene.spec.get("keep_shot") and self.shot_dir:
             # XP の画面など: リザルト表のスクショとは別に、いつも保存する (数字が読めたコマ。読めなければ最後のコマ)
@@ -413,8 +411,6 @@ class MatchTracker:
         shown = {k: v for k, v in values.items() if not k.startswith("_")}
         self.status = f"{scene.name} を読んだ: {shown}"
         self._tell(scene.name, shown)
-        if scene.name in ("judge", "personal") and fast_news:
-            say("判断", f"このあと XP の画面が一瞬で消えることがあるので、{int(self.fast_window)}秒間は細かく (1秒15コマ) 見ます")
         if self.on_progress and self.match.get("result") and not self.match.get("_replay"):
             try:
                 self.on_progress({k: v for k, v in self.match.items() if not k.startswith("_")})
@@ -449,8 +445,6 @@ class MatchTracker:
         got = self._lamp_weapons()
         if got:
             say("試合終了", f"試合中にイカランプで読んだブキ: {got}")
-        if now >= self.fast_until:
-            say("判断", f"このあと XP の画面が一瞬で消えることがあるので、{int(self.fast_window)}秒間は細かく (1秒15コマ) 見ます")
         self.fast_until = now + self.fast_window
         self.last_update = now
         self.status = f"ジャッジくんの旗: {result}"
