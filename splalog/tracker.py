@@ -98,6 +98,10 @@ class MatchTracker:
         self.fast_window = float(m.get("fast_after_result_sec", 40))
         self.frames: list = []  # 今の画面で読んだフレーム (名前の多数決用)
         self.committed_at: dict[str, float] = {}
+        # 成績・リザルト表・XP の画面は、映っている間は1回だけ読む (いったん消えてからまた出たら、また読む)。
+        # リザルト表は長く映ったままなので、読み直して同じ試合を2行にしないため
+        self.reread_blocked: dict[str, bool] = {}
+        self.gone_since: dict[str, float] = {}
         self.status = "待機中"
         # 試合中のイカランプ (8人分のブキ)。試合が始まってから勝敗が出るまで、数秒おきに読む
         self.use_lamps = bool(m.get("lamps", True))
@@ -319,28 +323,17 @@ class MatchTracker:
                 continue
             if now - self.committed_at.get(r.name, -1e9) < self.cooldown:
                 continue
-            if r.requires and not self._requirement_met(r, now):
+            if r.requires and self.reread_blocked.get(r.name):
+                # 一度読んだ画面: 映ったままの間は読み直さない。5秒続けて消えたら、次に出たときにまた読む
+                if r.detector.detect(frame):
+                    self.gone_since.pop(r.name, None)
+                elif now - self.gone_since.setdefault(r.name, now) >= 5:
+                    self.reread_blocked[r.name] = False
+                    self.gone_since.pop(r.name, None)
                 continue
             if r.detector.detect(frame):
                 return r
         return None
-
-    def _requirement_met(self, r: SceneReader, now) -> bool:
-        """例: リザルト表は「試合が終わったあと、まだ一度も読んでいない」ときだけ使う
-        (リザルト表は長く映ったままなので、同じ画面を2回読んで同じ試合を2行にしない。
-        ロビーで開き直したリザルトは表示の位置が違うので、もともとお手本と合わない)"""
-        need = r.requires["scene"]
-        t_need = self.committed_at.get(need)
-        if need == "judge":
-            # 勝ち負けの画面 (左上の WIN/LOSE) をワイプなどで隠していて読めなかった:
-            # ジャッジくんの旗を読んだ時刻か、試合中の画面を最後に見た時刻 (= 試合の終わりごろ) を代わりに使う
-            alt = [t for t in (self.committed_at.get("judge_flag"),
-                               self.play_last if self.play_first is not None else None) if t is not None]
-            if alt and (t_need is None or max(alt) > t_need):
-                t_need = max(alt)
-        if t_need is None or now - t_need > float(r.requires.get("within_sec", 120)):
-            return False
-        return self.committed_at.get(r.name, -1e9) < t_need
 
     def _commit(self, now):
         scene, readings = self.active, self.readings
@@ -348,6 +341,8 @@ class MatchTracker:
         if scene is None or not readings:
             return
         values = last_stable(readings) if scene.spec.get("vote") == "last" else vote(readings)
+        if scene.requires:
+            self.reread_blocked[scene.name] = True  # 画面が消えるまで読み直さない
         if scene.rows and values.get("_self_row") is None:
             # 自分の行の矢印が無い = リザルト表ではない (よく似た別の画面)。なかったことにする
             say("判定", "リザルト表 判定やめ (自分の行の矢印が無い = よく似た別の画面でした)")

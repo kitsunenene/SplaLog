@@ -65,7 +65,8 @@ class SceneReader:
         self.rows = spec.get("rows")
         # 画面が出始めは演出で動いていることがあるので、最初の数フレームは読まない
         self.settle_frames = int(spec.get("settle_frames", 0))
-        # 例 {"scene": "judge", "within_sec": 120}: 試合終了の直後に初めて出たときだけ使う
+        # "requires" がある画面 (成績・リザルト表・XP) は、映っている間は1回だけ読む (いったん消えてからまた出たら、また読む)。
+        # 中身 ({"scene": "judge", ...}) は今は使っていない
         self.requires = spec.get("requires")
         self._libs: dict[str, LabelLibrary] = {}
 
