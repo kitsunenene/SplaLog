@@ -326,8 +326,9 @@ class MatchTracker:
         return None
 
     def _requirement_met(self, r: SceneReader, now) -> bool:
-        """例: リザルト表は「試合終了画面のあと、まだ一度も読んでいない」ときだけ使う
-        (ロビーで前の試合のリザルトを開き直しても記録しない)"""
+        """例: リザルト表は「試合が終わったあと、まだ一度も読んでいない」ときだけ使う
+        (リザルト表は長く映ったままなので、同じ画面を2回読んで同じ試合を2行にしない。
+        ロビーで開き直したリザルトは表示の位置が違うので、もともとお手本と合わない)"""
         need = r.requires["scene"]
         t_need = self.committed_at.get(need)
         if need == "judge":
