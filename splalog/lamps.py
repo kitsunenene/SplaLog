@@ -265,10 +265,12 @@ class LampLog:
         with self._lock:
             if self.votes[i]:
                 return self.votes[i].most_common(1)[0][0]
-            # 自信のある読みが1つも無い → 開始直後のコマで5回以上・8割以上同じ1位なら、それにする
+            # 自信のある読みが1つも無い → 開始直後のコマでいちばん多く1位だったもの (5回以上・ほかより多い)。
+            # よく似たブキ (デコと無印・スコープの有る無し・色違い) を少し間違えることはあっても、空欄よりよい
             if self.soft[i]:
-                w, k = self.soft[i].most_common(1)[0]
-                if k >= SOFT_MIN and k >= 0.8 * sum(self.soft[i].values()):
+                top = self.soft[i].most_common(2)
+                w, k = top[0]
+                if k >= SOFT_MIN and (len(top) == 1 or k > top[1][1]):
                     return w
             return None
 
