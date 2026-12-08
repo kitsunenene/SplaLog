@@ -306,6 +306,7 @@ class MatchTracker:
                     say("試合中", "試合の画面です。イカランプで8人のブキを読んでいます"
                         + ("" if self.lamp_log.fresh else " (開始の画面を見ていないので、試合の途中かもしれません。ランプの大きさも探して読みます)"))
                     self._lamps_told = False
+                    self._lamps_said = None  # 「8人のブキが分かりました」で出したブキ
                     self._lamps_early = not self.lamp_log.fresh  # 途中から見始めたときは、開始直後の仮読みは無い
                 if not getattr(self, "_lamps_early", True) and now - self.lamp_log.t0 > START_SEC:
                     self._lamps_early = True
@@ -315,7 +316,8 @@ class MatchTracker:
                                      f"　(まだ決まっていない{left}人は、このあとも読みます)")
                 if not getattr(self, "_lamps_told", True) and all(self.lamp_log.decided(i) for i in range(8)):
                     self._lamps_told = True
-                    say("試合中", f"8人のブキが分かりました: {self._lamp_weapons()}")
+                    self._lamps_said = self._lamp_weapons()
+                    say("試合中", f"8人のブキが分かりました: {self._lamps_said}")
             except Exception as e:  # ランプの読み取りの失敗で記録を止めない
                 say("注意", f"イカランプを読めませんでした ({e})。この後はランプを使いません")
                 self.use_lamps = False
@@ -442,9 +444,7 @@ class MatchTracker:
         self.match["result"] = self.match["_flag_result"] = result
         side = "自分のチーム (左) 側のジャッジくん" if result == "WIN" else "相手のチーム (右) 側のコジャッジくん"
         say("試合終了", f"{result}　({side}が旗を上げたので)")
-        got = self._lamp_weapons()
-        if got:
-            say("試合終了", f"試合中にイカランプで読んだブキ: {got}")
+        self._tell_lamps()
         self.fast_until = now + self.fast_window
         self.last_update = now
         self.status = f"ジャッジくんの旗: {result}"
@@ -453,6 +453,19 @@ class MatchTracker:
                 self.on_progress({k: v for k, v in self.match.items() if not k.startswith("_")})
             except Exception as e:
                 say("注意", f"スプシに途中経過を送れませんでした: {e}")
+
+    def _tell_lamps(self):
+        """試合が終わったときに1回だけ: 試合中に読んだブキを確定させたと書く (試合中に出した一覧と違うときは一覧も)"""
+        if self.match.get("_lamps_end_told"):
+            return
+        got = self._lamp_weapons()
+        if not got:
+            return
+        self.match["_lamps_end_told"] = True
+        if got == getattr(self, "_lamps_said", None):
+            say("試合終了", "ブキを確定させました")
+        else:
+            say("試合終了", f"ブキを確定させました: {got}")
 
     def _tell(self, name: str, v: dict):
         """読んだ画面を、ログに分かりやすく書く"""
@@ -465,10 +478,9 @@ class MatchTracker:
             if who:
                 say("試合開始", f"メンバー: {who}")
         elif name == "judge":
-            say("試合終了", f"{v.get('result') or '勝ち負けは読めませんでした'}")
-            got = self._lamp_weapons()
-            if got:
-                say("試合終了", f"試合中にイカランプで読んだブキ: {got}")
+            if not (m.get("_flag_result") and m.get("_flag_result") == v.get("result")):  # 旗で同じ勝ち負けをもう出した
+                say("試合終了", f"{v.get('result') or '勝ち負けは読めませんでした'}")
+            self._tell_lamps()
         elif name == "personal":
             say("結果", "自分の成績: " + _summary({**{k: m.get(k) for k in ("mode", "rule", "stage")}, **v, "result": None})
                 .removeprefix("? / ") + (f" / 塗り {v['paint']}p" if v.get("paint") is not None else ""))
