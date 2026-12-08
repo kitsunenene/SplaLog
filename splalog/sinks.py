@@ -18,7 +18,6 @@ class CsvSink:
         from . import records
         if self.path.resolve() == records.PATH.resolve():  # 全記録のファイル → 記録元「アプリ」として足す
             records.append(list(self.columns.keys()), to_row(match, self.columns))
-            print(f"【記録】CSV に書きました: {self.path.relative_to(ROOT).as_posix() if self.path.is_relative_to(ROOT) else self.path}")
             return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         new = not self.path.exists()
@@ -27,7 +26,6 @@ class CsvSink:
             if new:
                 w.writerow(list(self.columns.keys()))
             w.writerow(to_row(match, self.columns))
-        print(f"【記録】CSV に書きました: {self.path.relative_to(ROOT).as_posix() if self.path.is_relative_to(ROOT) else self.path}")
 
 
 def to_row(match: dict, columns: dict) -> list:
@@ -66,7 +64,6 @@ class SheetsSink:
             for attempt in range(6):
                 try:
                     self.ws.append_row(row, value_input_option="USER_ENTERED")
-                    print(f"【記録】スプシに書きました (シート「{self.ws.title}」)")
                     break
                 except Exception as e:  # ネットワーク・API制限など
                     wait = 5 * 2 ** attempt
@@ -159,8 +156,6 @@ class AppsScriptSink:
                         print(f"【スプシ】仮に書いた行を上書きできないので、新しい行に書きます ({e})")
                         res = self.send(row)
                     if res.strip().startswith("ok"):
-                        print(f"【記録】スプシに書きました (シート「{self.sheet}」)" if final
-                              else "【スプシ】勝ち負けが出たので仮に書きました (試合が確定したら書き直します)")
                         break
                     print(f"【注意】スプシのスクリプトに断られました (合言葉の違いなど): {res[:200]}")
                     break  # 合言葉違いなどは再送しても同じ

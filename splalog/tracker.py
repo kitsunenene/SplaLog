@@ -57,6 +57,28 @@ def _team_list(m: dict, groups) -> str:
     return " / ".join(parts)
 
 
+def _sides(m: dict, groups) -> dict:
+    """{'味方': [...], '敵': [...]} (読めなかった「?」は除き、並びは気にしないので並べ替える)"""
+    return {side: sorted(str(m[k]) for k in keys if m.get(k) and str(m[k]).strip("?")) for side, keys in groups}
+
+
+def _side_diff(before: dict, after: dict) -> list[str]:
+    """チームごとに、前の読みと今の読みの違い: ["味方 ○○ → △△", ...]"""
+    from collections import Counter
+    out = []
+    for side in after:
+        a, b = Counter(before.get(side, [])), Counter(after[side])
+        gone, new = sorted((a - b).elements()), sorted((b - a).elements())
+        if gone or new:
+            out.append(f"{side} {', '.join(gone) or '(なし)'} → {', '.join(new) or '(なし)'}")
+    return out
+
+
+# ログに出した値と、確定した値を見比べる項目 (並び順は _summary と同じ)
+_SAID_KEYS = (("result", ""), ("mode", "モード"), ("rule", "ルール"), ("stage", "ステージ"), ("weapon", "自分のブキ"),
+              ("kill", "キル"), ("death", "デス"), ("special", "スペシャル"), ("paint", "塗り"), ("xp", "XP"))
+
+
 def _summary(m: dict) -> str:
     """試合の記録を1行で: WIN / Xマッチ ガチエリア ナメロウ金属 / スプラローラー 7キル 8デス 2スペシャル / XP 2234.0"""
     where = " ".join(str(m[k]) for k in ("mode", "rule", "stage") if m.get(k))
@@ -318,6 +340,7 @@ class MatchTracker:
                     self._lamps_told = True
                     self._lamps_said = self._lamp_weapons()
                     say("試合中", f"8人のブキが分かりました: {self._lamps_said}")
+                    self._said_weapons(self._lamp_sides())
             except Exception as e:  # ランプの読み取りの失敗で記録を止めない
                 say("注意", f"イカランプを読めませんでした ({e})。この後はランプを使いません")
                 self.use_lamps = False
@@ -396,7 +419,6 @@ class MatchTracker:
                 try:
                     imwrite(ROOT / path, img)
                     self.match.setdefault("_more_shots", []).append(str(path).replace("\\", "/"))
-                    say("スクショ", f"保存しました: {self.match['_more_shots'][-1]}")
                 except Exception as e:
                     say("注意", f"スクショを保存できません: {e}")
         # 自分の行の位置から勝敗を補完 (勝ったチームが上4行)
@@ -408,7 +430,6 @@ class MatchTracker:
             path = Path(self.shot_dir) / name
             imwrite(ROOT / path, self.best_frame)
             self.match["screenshot"] = str(path).replace("\\", "/")
-            say("スクショ", f"保存しました: {self.match['screenshot']}")
         self.last_update = now
         shown = {k: v for k, v in values.items() if not k.startswith("_")}
         self.status = f"{scene.name} を読んだ: {shown}"
@@ -444,7 +465,8 @@ class MatchTracker:
         self.match["result"] = self.match["_flag_result"] = result
         side = "自分のチーム (左) 側のジャッジくん" if result == "WIN" else "相手のチーム (右) 側のコジャッジくん"
         say("試合終了", f"{result}　({side}が旗を上げたので)")
-        self._tell_lamps()
+        self._said("result")
+        self._after_end()
         self.fast_until = now + self.fast_window
         self.last_update = now
         self.status = f"ジャッジくんの旗: {result}"
@@ -454,18 +476,36 @@ class MatchTracker:
             except Exception as e:
                 say("注意", f"スプシに途中経過を送れませんでした: {e}")
 
-    def _tell_lamps(self):
-        """試合が終わったときに1回だけ: 試合中に読んだブキを確定させたと書く (試合中に出した一覧と違うときは一覧も)"""
-        if self.match.get("_lamps_end_told"):
+    def _after_end(self):
+        """試合が終わったときに1回だけ: ランプのブキの読みを終えたことと、次に待つ画面を書く"""
+        if self.match.get("_end_told"):
             return
+        self.match["_end_told"] = True
         got = self._lamp_weapons()
-        if not got:
-            return
-        self.match["_lamps_end_told"] = True
-        if got == getattr(self, "_lamps_said", None):
-            say("試合終了", "ブキを確定させました")
-        else:
-            say("試合終了", f"ブキを確定させました: {got}")
+        if got:
+            if got == getattr(self, "_lamps_said", None):
+                say("試合終了", "ランプのブキの読みを終えました")
+            else:
+                say("試合終了", f"ランプのブキの読みを終えました: {got}")
+            self._said_weapons(self._lamp_sides())
+        say("待機", "結果の画面 (自分の成績・リザルト表など) を待っています")
+
+    def _said(self, *keys):
+        """これらの値をログに出した (確定のときは、ここから変わった所だけ書く)"""
+        said = self.match.setdefault("_said", {})
+        for k in keys:
+            said[k] = self.match.get(k)
+
+    def _said_weapons(self, sides: dict):
+        self.match.setdefault("_said", {})["_weapons"] = sides
+
+    def _lamp_sides(self) -> dict:
+        """ランプで読めたブキ {'味方': [...], '敵': [...]} (並べ替え済み)"""
+        log = self.lamp_log
+        if log is None:
+            return {}
+        return {nm: sorted(log.best(i) for i in rng if log.has(i) and log.best(i))
+                for nm, rng in (("味方", range(0, 4)), ("敵", range(4, 8)))}
 
     def _tell(self, name: str, v: dict):
         """読んだ画面を、ログに分かりやすく書く"""
@@ -473,6 +513,7 @@ class MatchTracker:
         if name == "start":
             where = " / ".join(str(v[k]) for k in ("rule", "stage") if v.get(k))
             say("試合開始", f"試合が始まりました: {where or '(ルール・ステージは読めませんでした)'}")
+            self._said("rule", "stage")
             who = _team_list(v, (("味方", ["name_ally1", "name_ally2", "name_ally3"]),
                                 ("敵", ["name_enemy1", "name_enemy2", "name_enemy3", "name_enemy4"])))
             if who:
@@ -480,15 +521,31 @@ class MatchTracker:
         elif name == "judge":
             if not (m.get("_flag_result") and m.get("_flag_result") == v.get("result")):  # 旗で同じ勝ち負けをもう出した
                 say("試合終了", f"{v.get('result') or '勝ち負けは読めませんでした'}")
-            self._tell_lamps()
+            self._said("result")
+            self._after_end()
         elif name == "personal":
             say("結果", "自分の成績: " + _summary({**{k: m.get(k) for k in ("mode", "rule", "stage")}, **v, "result": None})
                 .removeprefix("? / ") + (f" / 塗り {v['paint']}p" if v.get("paint") is not None else ""))
+            self._said("mode", "rule", "stage", "weapon", "kill", "death", "special", "paint")
         elif name == "scoreboard":
-            say("結果", "リザルト表を読みました (8人のブキと成績)。名前は裏で読んでいます")
+            table = _sides(v, _WEAPONS)
+            lamps = m.get("_said", {}).get("_weapons")
+            if not any(table.values()):
+                say("結果", "リザルト表のブキは読めませんでした")
+            elif lamps and any(lamps.values()):
+                diff = _side_diff(lamps, table)
+                say("結果", "リザルト表のブキ: " + (" / ".join(diff) + " (ランプ → リザルト表)" if diff else "ランプの読みと同じでした"))
+            else:
+                say("結果", f"リザルト表のブキ: {_team_list(v, _WEAPONS)}")
+            self._said_weapons(table)
+            if "personal" not in m.get("_scenes", set()):  # 自分の成績の画面を見逃した: 自分の行の成績を出す
+                say("結果", "自分の成績 (リザルト表の自分の行): " + _summary({**{k: m.get(k) for k in ("mode", "rule", "stage", "weapon")}, **{k: v.get(k) for k in ("kill", "death", "special")}, "result": None})
+                    .removeprefix("? / ") + (f" / 塗り {v['paint']}p" if v.get("paint") is not None else ""))
+                self._said("mode", "rule", "stage", "weapon", "kill", "death", "special", "paint")
         elif name in ("xpower", "xp_measure"):
             if v.get("xp") is not None:
                 say("結果", f"Xパワー: {v['xp']}" + ("　(計測完了)" if name == "xp_measure" else ""))
+                self._said("xp")
             else:
                 say("結果", "Xパワー: 計測中 (まだ数字は出ません)")
         else:
@@ -542,6 +599,7 @@ class MatchTracker:
             return
         match.update(got)
         say("結果", "名前を読みました: " + (_team_list(match, _SIDES) or "(読めた名前はありません)"))
+        match.setdefault("_said", {})["_names"] = _sides(match, _SIDES)
         if match is self.match and self.on_progress and match.get("result") and not match.get("_replay"):
             try:
                 self.on_progress({k: v for k, v in match.items() if not k.startswith("_")})
@@ -569,7 +627,6 @@ class MatchTracker:
                 say("注意", f"スクショを保存できません: {e}")
         if paths:
             self.match["screenshot"] = " ; ".join(paths)
-            say("スクショ", "リザルト表が無かったので、代わりに自分の成績とイカランプの画面を保存しました: " + self.match["screenshot"])
 
     def _flush(self, reason: str):
         self.close_after_names = False
@@ -600,18 +657,18 @@ class MatchTracker:
                 self.match["mode"] = "観戦?" + (f" {self.match['mode']}" if self.match.get("mode") else "")
                 say("注意", "自分の成績の画面が読めませんでした。観戦かもしれないので、モードに「観戦?」と付けて記録します")
             row = {k: v for k, v in self.match.items() if not k.startswith("_")}
-            for note in self.team.apply(row, self.last_update):
+            fixed = self.team.apply(row, self.last_update)
+            for note in fixed:
                 say("判断", f"チームの人の名前を直しました: {note}")
+            if fixed:  # 直した名前はもう書いたので、確定のときにもう一度は出さない
+                self.match.setdefault("_said", {})["_names"] = _sides(row, _SIDES)
             why = {"リザルト表": "リザルト表を読み終えたので確定しました",
                    "次の試合が始まった": "次の試合が始まったので確定しました",
                    "時間経過": f"結果の画面が終わって{int(self.flush_after)}秒たったので確定しました",
                    "終了": "アプリを閉じるので確定しました"}.get(reason, reason)
-            say("試合確定", f"{_summary(row)}　({why})")
-            who, arms = _team_list(row, _SIDES), _team_list(row, _WEAPONS)
-            if who:
-                say("試合確定", f"　名前: {who}")
-            if arms:
-                say("試合確定", f"　ブキ: {arms}")
+            say("試合確定", f"{why}。記録します")
+            for c in self._changes(row):
+                say("試合確定", f"　{c}")
             self.on_match(row)
             # 遊んでいる間に付けたラベルを次の試合から使えるように、辞書を読み込み直す
             for r in self.readers:
@@ -620,6 +677,27 @@ class MatchTracker:
         if self.match.get("result") and reason != "終了":
             say("待機", "次の試合を待っています")
         self.match = {}
+
+    def _changes(self, row: dict) -> list[str]:
+        """ログに出した値から、確定のときに変わった所 (出していなかった値も)"""
+        said = self.match.get("_said", {})
+        out = []
+        for k, ja in _SAID_KEYS:
+            now = row.get(k)
+            if now in (None, "") or (k in said and said[k] == now):
+                continue
+            before = said.get(k)
+            label = ja or "勝ち負け"
+            out.append(f"{label}: {before} → {now}" if before not in (None, "") else f"{label}: {now}")
+        for key, groups, ja in (("_names", _SIDES, "名前"), ("_weapons", _WEAPONS, "ブキ")):
+            now = _sides(row, groups)
+            if not any(now.values()):
+                continue
+            if key in said:
+                out += [f"{ja}: {d}" for d in _side_diff(said[key], now)]
+            else:
+                out.append(f"{ja}: {_team_list(row, groups)}")
+        return out
 
     def close(self):
         if self.active:
