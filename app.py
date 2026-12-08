@@ -223,11 +223,6 @@ def main():
             except Exception as e:
                 print(f"【注意】書き込めませんでした ({type(s).__name__}): {e}")
 
-    def on_progress(row):  # 勝敗が出たら、確定を待たずにシートに書いておく (確定したら上書き)
-        for s in sinks:
-            if hasattr(s, "update"):
-                s.update(row)
-
     clock = None
     if args.video:
         # OBSの録画ファイル名 (例 2026-03-18 21-35-31.mp4) から録画開始日時を読む
@@ -238,7 +233,7 @@ def main():
         if m:
             start = datetime(*map(int, m.groups()))
             clock = lambda t: start + timedelta(seconds=t)
-    tracker = MatchTracker(readers, cfg, on_match, clock, on_progress)
+    tracker = MatchTracker(readers, cfg, on_match, clock)
     cap_cfg = cfg.get("capture", {})
     src = Source(device=args.device or cap_cfg.get("device", "auto"), video=args.video,
                  width=cap_cfg.get("width", 1920), height=cap_cfg.get("height", 1080),

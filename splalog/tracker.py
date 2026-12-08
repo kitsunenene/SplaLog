@@ -91,7 +91,7 @@ def _summary(m: dict) -> str:
 
 
 class MatchTracker:
-    def __init__(self, readers: list[SceneReader], cfg: dict, on_match, clock=None, on_progress=None):
+    def __init__(self, readers: list[SceneReader], cfg: dict, on_match, clock=None):
         self.readers = readers
         m = cfg.get("match", {})
         self.flush_after = float(m.get("flush_after_sec", 40))
@@ -103,7 +103,6 @@ class MatchTracker:
             from . import account
             self.shot_dir = account.rel(account.DIR / "shots")
         self.on_match = on_match
-        self.on_progress = on_progress  # 勝敗が出たあと、画面を読むたびに途中経過を渡す (シートに先に書く用)
         from .team import TeamFixer
         self.team = TeamFixer(cfg.get("team"))  # チームメンバーの名前の読み間違いを直す
         # 時刻 → 日時。録画ファイルでは「録画開始 + 経過秒」にする
@@ -434,11 +433,6 @@ class MatchTracker:
         shown = {k: v for k, v in values.items() if not k.startswith("_")}
         self.status = f"{scene.name} を読んだ: {shown}"
         self._tell(scene.name, shown)
-        if self.on_progress and self.match.get("result") and not self.match.get("_replay"):
-            try:
-                self.on_progress({k: v for k, v in self.match.items() if not k.startswith("_")})
-            except Exception as e:  # 途中経過の送信の失敗で記録を止めない
-                say("注意", f"スプシに途中経過を送れませんでした: {e}")
 
     def _ensure_match(self, now):
         """開始画面を見逃した試合: 試合中の画面を最初に見た時刻から開始時刻を出す (ルール紹介はその約10秒前)"""
@@ -470,11 +464,6 @@ class MatchTracker:
         self.fast_until = now + self.fast_window
         self.last_update = now
         self.status = f"ジャッジくんの旗: {result}"
-        if self.on_progress and not self.match.get("_replay"):
-            try:
-                self.on_progress({k: v for k, v in self.match.items() if not k.startswith("_")})
-            except Exception as e:
-                say("注意", f"スプシに途中経過を送れませんでした: {e}")
 
     def _after_end(self):
         """試合が終わったときに1回だけ: ランプのブキの読みを終えたことと、次に待つ画面を書く"""
@@ -600,11 +589,6 @@ class MatchTracker:
         match.update(got)
         say("結果", "名前を読みました: " + (_team_list(match, _SIDES) or "(読めた名前はありません)"))
         match.setdefault("_said", {})["_names"] = _sides(match, _SIDES)
-        if match is self.match and self.on_progress and match.get("result") and not match.get("_replay"):
-            try:
-                self.on_progress({k: v for k, v in match.items() if not k.startswith("_")})
-            except Exception as e:
-                say("注意", f"スプシに途中経過を送れませんでした: {e}")
 
     def _save_fallback_shots(self):
         """リザルト表のスクショが無い試合: 自分の成績の画面と、ランプの編成が分かるコマを保存する"""

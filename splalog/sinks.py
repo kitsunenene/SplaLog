@@ -100,7 +100,7 @@ class AppsScriptSink:
     def _post(self, payload: dict) -> str:
         data = self._json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = self._req.Request(self.url, data=data, headers={"Content-Type": "application/json"})
-        with self._req.urlopen(req, timeout=30) as r:
+        with self._req.urlopen(req, timeout=60) as r:  # スプシのスクリプトは 30 秒以上かかることがある
             return r.read().decode("utf-8", "replace")
 
     def send(self, row: list) -> str:
@@ -108,12 +108,7 @@ class AppsScriptSink:
                            "header": list(self.columns.keys()), "row": row})
 
     def write(self, match: dict):
-        self.q.put((to_row(match, self.columns), True))
-
-    def update(self, match: dict):
-        """試合の途中経過 (勝敗が出たあと、画面を読むたび)。同じ試合の行があれば上書き、無ければ書き足す。
-        試合が確定したら write で確定版に上書きする"""
-        self.q.put((to_row(match, self.columns), False))
+        self.q.put(to_row(match, self.columns))
 
     def _ops(self, ops: list) -> list:
         res = self._json.loads(self._post({"token": self.token, "ops": ops}))
@@ -122,7 +117,8 @@ class AppsScriptSink:
         return [r.get("result") for r in res]
 
     def _upsert(self, row: list) -> str:
-        """1列目 (日時) が同じ行があればその行を書き換え、無ければ書き足す"""
+        """1列目 (日時) が同じ行があればその行を書き換え、無ければ書き足す
+        (時間切れで送り直したとき、スプシ側では前の分が書けていても2行にならないように)"""
         import re
 
         def nums(v):  # 「2026-12-05 09:00:00」と表示の「2026-12-05 9:00:00」を同じとみなす
@@ -135,34 +131,24 @@ class AppsScriptSink:
                 return "ok"
         return self.send(row)
 
-    def _superseded(self, row: list) -> bool:
-        """同じ試合の新しい版がもう待っている (古い途中経過は送らなくてよい)"""
-        with self.q.mutex:
-            return any(r[0] == row[0] for r, _ in self.q.queue)
-
     def _worker(self):
         while True:
-            row, final = self.q.get()
-            if not final and self._superseded(row):
-                self.q.task_done()
-                continue
+            row = self.q.get()
             for attempt in range(6):
                 try:
                     try:
                         res = self._upsert(row)
-                    except Exception as e:  # 上書きできなかったら、今までどおり書き足す (確定版だけ)
-                        if not final:
+                    except Exception as e:
+                        if isinstance(e, OSError):
+                            # 時間切れ・ネットの不調 (OSError) は書き足さずに、少し待ってもう一度上書きを試す。
+                            # 時間切れでもスプシ側では書けていることがあり、書き足すと同じ試合が2行になる
                             raise
-                        print(f"【スプシ】仮に書いた行を上書きできないので、新しい行に書きます ({e})")
-                        res = self.send(row)
+                        res = self.send(row)  # 上書きの仕組みが無い古いスクリプト: 書き足す
                     if res.strip().startswith("ok"):
                         break
                     print(f"【注意】スプシのスクリプトに断られました (合言葉の違いなど): {res[:200]}")
                     break  # 合言葉違いなどは再送しても同じ
                 except Exception as e:
-                    if not final:
-                        print(f"【スプシ】仮の書き込みを送れませんでした ({e})。試合が確定したときにまた送ります")
-                        break
                     wait = 5 * 2 ** attempt
                     print(f"【スプシ】送れませんでした ({e})。{wait}秒後にもう一度送ります")
                     time.sleep(wait)
