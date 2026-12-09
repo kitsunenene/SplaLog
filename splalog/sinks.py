@@ -7,6 +7,7 @@ import threading
 import time
 
 from .vision import ROOT
+from .log import say
 
 
 class CsvSink:
@@ -26,6 +27,12 @@ class CsvSink:
             if new:
                 w.writerow(list(self.columns.keys()))
             w.writerow(to_row(match, self.columns))
+
+
+def date_key(v) -> tuple:
+    """日時の見比べ用: 「2026-12-05 09:00:00」と、スプシの表示の「2026-12-05 9:00:00」を同じとみなす"""
+    import re
+    return tuple(int(x) for x in re.findall(r"\d+", str(v)))
 
 
 def to_row(match: dict, columns: dict) -> list:
@@ -53,7 +60,7 @@ class SheetsSink:
             self.ws.append_row(list(columns.keys()), value_input_option="USER_ENTERED")
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._worker, daemon=True).start()
-        print(f"【スプシ】つながりました: {sh.title} / {title}")
+        say("スプシ", f"つながりました: {sh.title} / {title}")
 
     def write(self, match: dict):
         self.q.put(to_row(match, self.columns))
@@ -67,10 +74,10 @@ class SheetsSink:
                     break
                 except Exception as e:  # ネットワーク・API制限など
                     wait = 5 * 2 ** attempt
-                    print(f"【スプシ】送れませんでした ({e})。{wait}秒後にもう一度送ります")
+                    say("スプシ", f"送れませんでした ({e})。{wait}秒後にもう一度送ります")
                     time.sleep(wait)
             else:
-                print("【注意】スプシに送れませんでした。記録は手元のファイル (records.csv) に残っています")
+                say("注意", "スプシに送れませんでした。記録は手元のファイル (records.csv) に残っています")
 
     def flush(self, timeout: float = 20):
         end = time.time() + timeout
@@ -95,7 +102,7 @@ class AppsScriptSink:
             raise ValueError("config.yaml の google_sheets.apps_script_url が未設定です (README の手順を参照)")
         self.q: queue.Queue = queue.Queue()
         threading.Thread(target=self._worker, daemon=True).start()
-        print(f"【起動】スプシのシート「{self.sheet}」に書きます")
+        say("起動", f"スプシのシート「{self.sheet}」に書きます")
 
     def _post(self, payload: dict) -> str:
         data = self._json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -116,17 +123,17 @@ class AppsScriptSink:
             raise RuntimeError(str(res)[:200])
         return [r.get("result") for r in res]
 
+    def dates(self) -> list:
+        """シートの1列目 (日時) を全部"""
+        return self._ops([{"op": "get", "sheet": self.sheet, "a1": "A1:A"}])[0] or []
+
     def _upsert(self, row: list) -> str:
         """1列目 (日時) が同じ行があればその行を書き換え、無ければ書き足す
         (時間切れで送り直したとき、スプシ側では前の分が書けていても2行にならないように)"""
-        import re
-
-        def nums(v):  # 「2026-12-05 09:00:00」と表示の「2026-12-05 9:00:00」を同じとみなす
-            return tuple(int(x) for x in re.findall(r"\d+", str(v)))
-        key = nums(row[0])
-        col = self._ops([{"op": "get", "sheet": self.sheet, "a1": "A1:A"}])[0] if len(key) >= 5 else []
+        key = date_key(row[0])
+        col = self.dates() if len(key) >= 5 else []
         for i in range(len(col) - 1, 0, -1):
-            if col[i] and nums(col[i][0]) == key:
+            if col[i] and date_key(col[i][0]) == key:
                 self._ops([{"op": "values", "sheet": self.sheet, "row": i + 1, "col": 1, "values": [row]}])
                 return "ok"
         return self.send(row)
@@ -146,14 +153,14 @@ class AppsScriptSink:
                         res = self.send(row)  # 上書きの仕組みが無い古いスクリプト: 書き足す
                     if res.strip().startswith("ok"):
                         break
-                    print(f"【注意】スプシのスクリプトに断られました (合言葉の違いなど): {res[:200]}")
+                    say("注意", f"スプシのスクリプトに断られました (合言葉の違いなど): {res[:200]}")
                     break  # 合言葉違いなどは再送しても同じ
                 except Exception as e:
                     wait = 5 * 2 ** attempt
-                    print(f"【スプシ】送れませんでした ({e})。{wait}秒後にもう一度送ります")
+                    say("スプシ", f"送れませんでした ({e})。{wait}秒後にもう一度送ります")
                     time.sleep(wait)
             else:
-                print("【注意】スプシに送れませんでした。記録は手元のファイル (records.csv) に残っています")
+                say("注意", "スプシに送れませんでした。記録は手元のファイル (records.csv) に残っています")
             self.q.task_done()
 
     def flush(self, timeout: float = 30):

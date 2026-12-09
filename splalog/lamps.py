@@ -26,6 +26,7 @@ from PIL import Image
 
 from .vision import ROOT, imread
 from .weaponsq import PARTNER, SCOPE_PAIRS
+from .log import say
 
 OFF = [371, 288, 205, 122]  # 時計 (x=960) からの距離
 LX = [960 - o for o in OFF] + [960 + o for o in OFF[::-1]]
@@ -36,6 +37,8 @@ DY = 0.3
 SIZES = (87, 88)          # 1 倍のときの絵の大きさ (87.4)
 HX, HY = 3, 4             # 決まった大きさで読むときに探すずれ (縦は録画ごとのずれ用)
 FREE_SIZES = range(78, 99)
+FREE_K = 30               # 大きさも探すとき、ほかの大きさでも比べる上位の数
+TOP_K = 12                # 2段階で読むとき、細かく比べ直す上位の数
 FREE_HX = 12
 HALF = 66
 GAP = 2.0                 # 1位と2位の差 (色の差の単位) がこれ以上の読みだけ数える
@@ -214,9 +217,14 @@ class LampReader:
             return []
         labels = list(self.arts)
         if not free:
-            sc = {l: max(self._score(R, l, S, HX, HY) for S in SIZES) for l in labels}
+            # 2段階: まず1つの大きさで全部のブキと比べ、上位だけをほかの大きさでも比べる (使うのは上位3つだけ。半分ほどの手間)
+            s1 = {l: self._score(R, l, SIZES[0], HX, HY) for l in labels}
+            top = sorted(s1, key=lambda l: -s1[l])[:TOP_K]
+            sc = {l: max([s1[l]] + [self._score(R, l, S, HX, HY) for S in SIZES[1:]]) for l in top}
         else:
-            s1 = {l: max(self._score(R, l, S, FREE_HX, HY) for S in (81, 87, 94)) for l in labels}
+            s0 = {l: self._score(R, l, 87, FREE_HX, HY) for l in labels}  # まず真ん中の大きさだけで全部
+            near = sorted(s0, key=lambda l: -s0[l])[:FREE_K]
+            s1 = {l: max(s0[l], *(self._score(R, l, S, FREE_HX, HY) for S in (81, 94))) for l in near}
             top = sorted(s1, key=lambda l: -s1[l])[:8]
             sc = {l: max(self._score(R, l, S, FREE_HX, HY) for S in FREE_SIZES) for l in top}
         return sorted(sc.items(), key=lambda kv: -kv[1])
@@ -224,7 +232,7 @@ class LampReader:
 
 class LampLog:
     """1試合ぶんのランプの読み (ランプごとに、自信のある読みの多数決)
-    読むのに 1コマ 1秒ほどかかるので、画面の処理を止めないよう裏のスレッドで読む (読んでいる間のコマは飛ばす)"""
+    読むのに 1コマ 1秒ほどかかるので、画面の処理を止めないよう裏のスレッドで読む (読んでいる間に来たコマは順番待ちにする)"""
 
     def __init__(self, fresh: bool = True):
         # fresh: 開始の画面を見てから読み始めた (= 最初に見た試合の画面が本当の開始直後)。
@@ -313,7 +321,7 @@ class LampLog:
             if got > self.shot_n:
                 self.shot, self.shot_n = f, got
         except Exception as e:  # ランプの読み取りの失敗で記録を止めない
-            print(f"【注意】イカランプを読めませんでした: {e}")
+            say("注意", f"イカランプを読めませんでした: {e}")
 
     def wait(self, timeout: float = 3.0):
         """裏で読んでいる途中なら、終わるまで少し待つ (試合を確定する前に)"""
@@ -355,8 +363,12 @@ def resolve(match: dict, log: LampLog | None, self_weapon: str | None = None, us
     if log is None or log.frames == 0:
         return notes
     log.wait()
+    unread = [k for k in ALLY + ENEMY if match.get(k) == "?"]
     for keys, lamps, name in ((ALLY, range(0, 4), "味方"), (ENEMY, range(4, 8), "敵")):
         preds = [log.best(i) for i in lamps if log.has(i)]
+        for k in keys:  # リザルト表で読めなかったブキは「?」で入っている → 空欄として、ランプの読みで埋める
+            if match.get(k) == "?":
+                match[k] = None
         have = [match.get(k) for k in keys]
         known = [w for w in have if w]
         if name == "味方" and known == [have[0]] and (have[0] in preds or len(preds) == 3):
@@ -401,4 +413,7 @@ def resolve(match: dict, log: LampLog | None, self_weapon: str | None = None, us
             odd = [w for w in known if w not in preds]
             if odd and len(preds) == 4:
                 notes.append(f"{name}のブキがリザルト表とイカランプで違います (リザルト表のほうを記録します): 表 {', '.join(known)} / ランプ {', '.join(preds)}")
+    for k in unread:  # ランプでも埋まらなかった所は「?」に戻す (読めなかった印)
+        if not match.get(k):
+            match[k] = "?"
     return notes

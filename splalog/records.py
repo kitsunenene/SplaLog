@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import os
 import shutil
 
 from . import account
@@ -57,10 +58,15 @@ def save(source: str, hdr: list, rows: list, backup: str | None = None):
     rows = sorted(rows, key=lambda r: r[0] if r else "")
     allrows = sorted(keep + [list(r) + [source] for r in rows], key=lambda r: r[0] if r else "")
     PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(PATH, "w", encoding="utf-8-sig", newline="") as f:  # Excelで文字化けしないBOM付き
+    # 別の名前に書いてから置き換える (書いている途中で落ちても、全記録のファイルが途中で切れない)
+    tmp = PATH.with_suffix(".csv.tmp")
+    with open(tmp, "w", encoding="utf-8-sig", newline="") as f:  # Excelで文字化けしないBOM付き
         w = csv.writer(f)
         w.writerow(list(hdr) + [SRC])
         w.writerows(allrows)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, PATH)
     return rows
 
 

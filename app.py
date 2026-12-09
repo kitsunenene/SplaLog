@@ -21,6 +21,7 @@ from splalog.capture import Source, list_devices
 from splalog.profile import build_readers, load_profile
 from splalog.sinks import AppsScriptSink, CsvSink, SheetsSink
 from splalog.tracker import MatchTracker
+from splalog.log import say
 from splalog.vision import ROOT, imwrite
 
 
@@ -140,8 +141,19 @@ def sheets_tool(cfg, upload: bool, csv_path: str | None = None, sheet: str | Non
         else:
             with open(path, encoding="utf-8-sig", newline="") as f:
                 rows = list(csv.reader(f))[1:]
+        # もうシートにある試合 (日時が同じ行) は送らない (送り直しで同じ試合が2行にならないように)
+        from splalog.sinks import date_key
+        try:
+            have = {date_key(c[0]) for c in sink.dates()[1:] if c and c[0]}
+        except Exception as e:  # 古いスクリプト (読む仕組みが無い) → 今までどおり全部送る
+            have = set()
+            print(f"[Sheets] シートにある試合を確かめられないので、全部送ります ({e})")
+        skipped = 0
         for i, row in enumerate(rows, 1):
             if i < start:
+                continue
+            if row and date_key(row[0]) in have:
+                skipped += 1
                 continue
             for attempt in range(5):
                 try:
@@ -153,7 +165,7 @@ def sheets_tool(cfg, upload: bool, csv_path: str | None = None, sheet: str | Non
             else:
                 print(f"[Sheets] {i}行目で止まりました。--start {i} で続きから送れます")
                 return 1
-        print(f"[Sheets] {len(rows)}行 送りました")
+        print(f"[Sheets] {len(rows) - skipped}行 送りました (もうシートにあった {skipped}試合は送っていません)")
 
 
 def main():
@@ -204,7 +216,7 @@ def main():
 
     columns = cfg["columns"]
     from splalog import account, records
-    print(f"【起動】アカウント: {account.NAME} (記録の場所: {account.rel(account.DIR)})")
+    say("起動", f"アカウント: {account.NAME} (記録の場所: {account.rel(account.DIR)})")
     sinks = [CsvSink(args.csv or cfg.get("csv_path") or account.rel(records.PATH), columns)]
     gs = cfg.get("google_sheets", {})
     if gs.get("enabled") and not args.no_sheets:
@@ -214,14 +226,14 @@ def main():
             else:
                 sinks.append(SheetsSink(gs, columns))
         except Exception as e:
-            print(f"【注意】スプシにつながりません: {e}  → 手元のファイル (records.csv) にだけ記録します")
+            say("注意", f"スプシにつながりません: {e}  → 手元のファイル (records.csv) にだけ記録します")
 
     def on_match(row):
         for s in sinks:
             try:
                 s.write(row)
             except Exception as e:
-                print(f"【注意】書き込めませんでした ({type(s).__name__}): {e}")
+                say("注意", f"書き込めませんでした ({type(s).__name__}): {e}")
 
     clock = None
     if args.video:
@@ -238,7 +250,7 @@ def main():
     src = Source(device=args.device or cap_cfg.get("device", "auto"), video=args.video,
                  width=cap_cfg.get("width", 1920), height=cap_cfg.get("height", 1080),
                  fps=cap_cfg.get("analyze_fps", 4), start_sec=args.start_sec)
-    print("【待機】見張りを始めました。試合が始まるのを待っています (止めるときはウィンドウの × か Q キー)")
+    say("待機", "見張りを始めました。試合が始まるのを待っています (止めるときはウィンドウの × か Q キー)")
     # 勝敗が出てからしばらくは速く見る (XP の画面は 0.1 秒ほどで消えることがある)
     slow_fps, fast_fps = float(cap_cfg.get("analyze_fps", 4)), float(cap_cfg.get("fast_fps", 15))
 
@@ -266,7 +278,7 @@ def main():
                     if key == "s":
                         p = ROOT / "snaps" / (datetime.now().strftime("%Y%m%d_%H%M%S_%f") + ".png")
                         imwrite(p, frame)
-                        print(f"【スクショ】snaps に保存しました: {p.relative_to(ROOT).as_posix()}")
+                        say("スクショ", f"snaps に保存しました: {p.relative_to(ROOT).as_posix()}")
         except KeyboardInterrupt:
             pass
         except Exception:
@@ -279,7 +291,7 @@ def main():
             for s in sinks:
                 if hasattr(s, "flush"):
                     s.flush()
-            print("【終了】終了しました")
+            say("終了", "終了しました")
 
     if win is not None:
         win.run(run_loop)  # 窓を閉じるまで戻らない (映像の処理は別のスレッド)

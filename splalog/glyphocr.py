@@ -318,13 +318,43 @@ class GlyphDict:
             self.glyphs.append((c, g))
         return True
 
+    def _templates(self) -> list:
+        """お手本を、比べるときの形 (小数・真っ平らかどうか) にしておく (毎回作り直すと遅い)"""
+        src = (self.glyphs if self.use_learned else []) + self.extra
+        key = (len(src), id(self.glyphs), id(self.extra), self.use_learned)
+        if getattr(self, "_tkey", None) != key:
+            self._tlist = [(c, t, t.shape[1], t.astype(np.float32), bool(np.std(t.astype(np.float32)) < 1e-3)) for c, t in src]
+            self._tkey = key
+        return self._tlist
+
     def best(self, g: np.ndarray) -> tuple[str, float, float]:
         """→ (字, 字を決める点数, いちばん似たお手本の点数)。
         字を決める点数では、めったに使わない字を RARE_PENALTY だけ減点する
-        (濁点だけ見直す・上位いくつかの平均で決める・両方向に比べる も試したが、良くならなかった)"""
+        (濁点だけ見直す・上位いくつかの平均で決める・両方向に比べる も試したが、良くならなかった)
+        点数は glyph_score と同じ。読む字の側の下ごしらえを幅ごとに1回だけにして速くしてある"""
         best_c, best_s, raw = "?", 0.0, 0.0
-        for c, t in (self.glyphs if self.use_learned else []) + self.extra:
-            s = glyph_score(g, t)
+        wa = g.shape[1]
+        pads: dict = {}
+        for c, t, wb, tf, tflat in self._templates():
+            if max(wa, wb) > 1.45 * min(wa, wb) + 3:
+                s = 0.0
+            else:
+                w = max(wa, wb)
+                if w not in pads:
+                    pa = cv2.copyMakeBorder(g, 2, 2, 2, w - wa + 2, cv2.BORDER_CONSTANT, value=0).astype(np.float32)
+                    pads[w] = (pa, bool(np.std(pa) < 1e-3))
+                pa, aflat = pads[w]
+                if wb == w:
+                    bb, bflat = tf, tflat
+                else:
+                    bb = cv2.copyMakeBorder(tf, 0, 0, 0, w - wb, cv2.BORDER_CONSTANT, value=0)
+                    bflat = bool(np.std(bb) < 1e-3)
+                if aflat or bflat:
+                    s = 0.0
+                else:
+                    s = float(cv2.matchTemplate(pa, bb, cv2.TM_CCOEFF_NORMED).max())
+                    if s != s:  # NaN
+                        s = 0.0
             raw = max(raw, s)
             if c not in COMMON and c not in TWINS:
                 s -= RARE_PENALTY

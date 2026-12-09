@@ -7,6 +7,7 @@ import time
 import numpy as np
 
 import cv2
+from .log import say
 
 
 def list_devices() -> list[tuple[int, str]]:
@@ -63,7 +64,7 @@ class Source:
             if fixed:
                 self.layout.rect = tuple(int(v) for v in fixed.split(","))
                 self.layout.update = lambda f: None
-                print(f"【起動】録画の中のゲーム画面の範囲 (指定): {self.layout.rect}")
+                say("起動", f"録画の中のゲーム画面の範囲 (指定): {self.layout.rect}")
             else:
                 self._prescan()
             if start_sec:
@@ -81,7 +82,7 @@ class Source:
                     f = cv2.resize(f, self.size, interpolation=cv2.INTER_AREA)
                 self.layout.update(f)
         self.cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-        print(f"【起動】録画の中のゲーム画面の範囲: {self.layout.rect}")
+        say("起動", f"録画の中のゲーム画面の範囲: {self.layout.rect}")
 
     def set_fps(self, fps: float):
         """1秒に何フレーム見るかを変える (試合のすぐ後だけ速くする、など)"""
