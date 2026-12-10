@@ -5,7 +5,6 @@ import time
 import urllib.request
 from pathlib import Path
 
-import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
 import sys  # noqa: E402
@@ -17,7 +16,8 @@ ARCHIVE = "過去の録画"  # 手元の全記録を写すシート
 
 
 def config():
-    return yaml.safe_load(open(ROOT / "config.yaml", encoding="utf-8"))
+    from splalog import settings  # 見本に増えた列 (順位など) は自分の config.yaml に無くても足して使う
+    return settings.load()
 
 
 def call(ops, quiet=False):

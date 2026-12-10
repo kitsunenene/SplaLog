@@ -48,6 +48,8 @@ match:
 
 # スプレッドシートの列: 見出し: 項目名
 # 項目名は profile.json のフィールド名 + 特別な項目(datetime, result, screenshot)
+# アプリが新しくなってこの見本に列が増えたら、自分の config.yaml に無くても自動で足して使います。
+# 足したくない列は、columns_skip: [xrank] のように項目名を書いておきます
 columns:
   日時: datetime
   モード: mode

@@ -15,7 +15,6 @@ import time
 from datetime import datetime
 
 import cv2
-import yaml
 
 from splalog.capture import Source, list_devices
 from splalog.profile import build_readers, load_profile
@@ -61,8 +60,8 @@ def single_instance() -> bool:
 
 
 def load_config() -> dict:
-    with open(ROOT / "config.yaml", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+    from splalog import settings  # 見本に増えた列 (順位など) は自分の config.yaml に無くても足して使う
+    return settings.load()
 
 
 def draw_overlay(frame, readers, scene_name, status):
