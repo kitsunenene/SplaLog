@@ -9,10 +9,15 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
 import time
 from datetime import datetime
+
+# numpy の行列計算 (OpenBLAS) は、何もしないと CPU の数だけ作業場所を先に取る (20スレッドの PC で約600MB)。
+# SplaLog は大きな行列の計算をしないので1つで足りる。numpy (cv2 が読み込む) より前に決める必要がある
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import cv2
 
