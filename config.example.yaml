@@ -77,6 +77,7 @@ columns:
   ウデマエ: udemae
   XP: xp
   スクショ: screenshot
+  順位: xrank
 
 # ラベル付けツールで番号選択できる候補 (labelフィールドの choices に名前で指定)
 choices:

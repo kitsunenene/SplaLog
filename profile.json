@@ -123,8 +123,9 @@
           45
         ],
         "template": "templates/scoreboard.png",
-        "threshold": 0.7,
-        "pre": "gray"
+        "threshold": 0.78,
+        "pre": "gray",
+        "also": [{"roi": [940, 668, 150, 45], "template": "templates/scoreboard_lose.png", "threshold": 0.78, "pre": "gray"}]
       },
       "starts_match": false,
       "save_screenshot": true,
@@ -287,18 +288,18 @@
       "keep_shot": true
     },
     "xp_measure": {
-      "detect": {
-        "roi": [
-          924,
-          330,
-          58,
-          58
-        ],
-        "template": "templates/xp_measure.png",
-        "threshold": 0.75,
-        "pre": "gray",
-        "search_pad": 24
-      },
+      "_note": "「Xパワー 計測中…」の字 (ルールに関係なく出る)。数字はまだ出ないので読まない。このあと同じ所が「計測完了!!」に変わる",
+      "detect": {"roi": [740, 425, 435, 60], "template": "templates/xp_measuring.png", "threshold": 0.75, "pre": "white"},
+      "fields": {},
+      "votes": 5,
+      "requires": {
+        "scene": "judge",
+        "within_sec": 300
+      }
+    },
+    "xp_measure_done": {
+      "_note": "「計測完了!!」の字 (計測中の画面から変わる)。下の大きい数字が計測で決まった Xパワー",
+      "detect": {"roi": [812, 425, 290, 65], "template": "templates/xp_measure_done.png", "threshold": 0.75, "pre": "gray"},
       "fields": {
         "xp": {
           "kind": "number",
@@ -310,6 +311,20 @@
           ],
           "parse": "tenth"
         }
+      },
+      "votes": 60,
+      "vote": "last",
+      "keep_shot": true,
+      "requires": {
+        "scene": "judge",
+        "within_sec": 300
+      }
+    },
+    "xp_rank": {
+      "_note": "「現在の順位」の字 (Xパワーの画面・計測完了の画面のあとに出る。順位が低いと出ない)。下の「54位」の数字を読む。前の順位が出てから新しい順位 (黄色・矢印つき) に変わるので、最後の値を読む",
+      "detect": {"roi": [800, 430, 290, 62], "template": "templates/xp_rank.png", "threshold": 0.75, "pre": "gray"},
+      "fields": {
+        "xrank": {"kind": "number", "roi": [590, 612, 760, 116], "parse": "int"}
       },
       "votes": 60,
       "vote": "last",

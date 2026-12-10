@@ -104,6 +104,9 @@ class SceneDetector:
                 tpl = cv2.cvtColor(tpl, cv2.COLOR_BGRA2BGR)
             t = preprocess(tpl, self.pre) if tpl.ndim == 3 else tpl
             self.templates[label] = cv2.GaussianBlur(t, (0, 0), self.blur) if self.blur else t
+        # "also": [{roi, template, ...}, ...] 別の場所のお手本も全部出ているときだけ、その画面とみなす
+        # (リザルト表は「WIN!」の札と「LOSE...」の札の両方。片方だけ一瞬似ても誤検出しない)
+        self.also = [SceneDetector(f"{name}+{i}", s) for i, s in enumerate(spec.get("also", []))]
 
     def best(self, frame: np.ndarray) -> tuple[str, float]:
         region = preprocess(crop(frame, self.roi, self.pad), self.pre)
@@ -115,7 +118,7 @@ class SceneDetector:
         return self.best(frame)[1]
 
     def detect(self, frame: np.ndarray) -> bool:
-        return self.score(frame) >= self.threshold
+        return self.score(frame) >= self.threshold and all(a.detect(frame) for a in self.also)
 
 
 def dir_stamp(d) -> tuple:

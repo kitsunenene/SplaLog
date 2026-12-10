@@ -92,6 +92,19 @@ class SceneReader:
             self._libs[key] = SquareIconLibrary(key, float(fspec.get("threshold", 0.8)))
         return self._libs[key]
 
+    def warm_up(self):
+        """お手本の辞書・数字の読み取りを先に読み込んでおく (起動直後に裏で呼ぶ)。
+        初めてのリザルト表で辞書をディスクから読むと、録画を読みながらだと十数秒止まることがあったため"""
+        specs = list(self.fields.items()) + list((self.rows or {}).get("columns", {}).items())
+        for field, fspec in specs:
+            if fspec.get("kind") == "label":
+                if fspec.get("square"):
+                    self.square_lib(fspec)
+                else:
+                    self.lib(field, fspec)
+            elif fspec.get("kind") == "number":
+                NumberReader.engine()
+
     def reload_libraries(self):
         """ラベル付けで増えたお手本を使えるようにする。中身が変わった辞書だけ読み直す"""
         for lib in self._libs.values():

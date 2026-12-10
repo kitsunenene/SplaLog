@@ -32,7 +32,7 @@ CASES = ROOT / "test_video" / "regress.json"
 OUT = ROOT / "test_video" / "regress_out"
 
 # 見比べる項目 (名前は人の名前なので入れない。読めた数だけ見る)
-FIELDS = ["datetime", "result", "mode", "rule", "stage", "weapon", "kill", "death", "special", "paint", "xp"]
+FIELDS = ["datetime", "result", "mode", "rule", "stage", "weapon", "kill", "death", "special", "paint", "xp", "xrank"]
 ALLY = ["weapon", "weapon_ally1", "weapon_ally2", "weapon_ally3"]
 ENEMY = ["weapon_enemy1", "weapon_enemy2", "weapon_enemy3", "weapon_enemy4"]
 NAMES = ["name", "name_ally1", "name_ally2", "name_ally3", "name_enemy1", "name_enemy2", "name_enemy3", "name_enemy4"]

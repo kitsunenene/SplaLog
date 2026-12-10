@@ -17,6 +17,8 @@ from .log import say, set_clock
 from .vision import ROOT, imwrite
 
 
+REAL_ONLY = {"personal", "scoreboard", "xpower", "xp_measure", "xp_measure_done", "xp_rank"}  # リプレイでは出ない画面 (本物の試合だけ)
+REPLAY_NEAR = 600.0  # この秒数以内にメモリープレイヤーの目印を見ていたら、成績の画面の無い試合はリプレイとみなす
 DRAW_MIN_PLAY = 30.0  # 試合の画面をこの秒数以上見ていて勝ち負けが出なかったら、無効試合 (通信切断など) とみなす (記録はしない)
 NAMES_WAIT = 90.0  # 名前待ちの試合は、名前を読み終わらなくてもこの秒数 (本当の時間) で記録する
 
@@ -44,7 +46,8 @@ def last_stable(readings: list[dict]) -> dict:
 _SIDES = (("味方", ["name", "name_ally1", "name_ally2", "name_ally3"]),
           ("敵", ["name_enemy1", "name_enemy2", "name_enemy3", "name_enemy4"]))
 _SCENE_JA = {"start": "開始の画面", "judge": "勝ち負けの画面", "personal": "自分の成績の画面",
-             "scoreboard": "リザルト表", "xpower": "Xパワーの画面", "xp_measure": "Xパワー計測の画面"}
+             "scoreboard": "リザルト表", "xpower": "Xパワーの画面", "xp_measure": "Xパワー計測中の画面",
+             "xp_measure_done": "Xパワー計測完了の画面", "xp_rank": "現在の順位の画面"}
 _WEAPONS = (("味方", ["weapon", "weapon_ally1", "weapon_ally2", "weapon_ally3"]),
             ("敵", ["weapon_enemy1", "weapon_enemy2", "weapon_enemy3", "weapon_enemy4"]))
 
@@ -174,22 +177,15 @@ class MatchTracker:
         self.flag_votes: list[tuple[float, str]] = []
         self.replay_checked = 0.0
         self.replay_seen = -1e9  # 最後にメモリープレイヤーだと決めた時刻
-        # メモリープレイヤーの試合一覧・「再生しますか?」の画面 (画面の真ん中なのでワイプで隠れにくい)。
-        # ボタン連打で一瞬しか映らないこともあるので、上の目印の補い
-        self.replay_menus = []
-        for name, roi, tpl, pre in (("一覧", [1220, 905, 200, 60], "templates/memory_player_list.png", "mask"),
-                                    ("再生の確認", [800, 195, 320, 65], "templates/memory_player_confirm.png", "gray")):
-            try:
-                from .vision import SceneDetector
-                self.replay_menus.append(SceneDetector(name, {"roi": roi, "template": tpl, "pre": pre,
-                                                              "threshold": 0.8, "search_pad": 24}))
-            except Exception as e:
-                say("注意", f"メモリープレイヤーの画面のお手本 ({name}) を読み込めません: {e}")
-        self.replay_menu_at = -1e9  # 最後にメモリープレイヤーの一覧・確認の画面を見た時刻
-        # 「再生する!」を押すと約2秒暗転して、すぐ開始の画面になる。一覧から戻って本物の試合を始めるときは
-        # ロビーとマッチングを通るので、この並び (一覧・確認 → 暗転 → 開始の画面) にはならない
-        self.replay_dark_at = -1e9  # 一覧・確認の画面のすぐあとの暗転を、最後に見た時刻
         self.replay_hits: list[float] = []  # 目印を見た時刻 (20秒以内に3回見たらメモリープレイヤー)
+        # お手本の辞書を裏で先に読み込む (初めての画面を読むときに見張りが止まらないように)
+        def warm():
+            for r in self.readers:
+                try:
+                    r.warm_up()
+                except Exception:
+                    pass  # 読み込めなければ、ふつうに初めて読むときに読む
+        threading.Thread(target=warm, daemon=True).start()
 
     @staticmethod
     def _usual_weapons(cfg: dict) -> dict:
@@ -238,10 +234,6 @@ class MatchTracker:
                     self._flush("次の試合が始まった")
                     self.match = {"datetime": self.clock(now).strftime("%Y-%m-%d %H:%M:%S"), "_t": now}
                     self.lamp_log = None
-                    if now - self.replay_dark_at < 3:
-                        self.match["_replay"] = True
-                        say("リプレイ", "メモリープレイヤーで「再生する」→ 暗転 → すぐ開始の画面になったので、"
-                                       "リプレイの試合です。記録しません")
             self.seen += 1
             votes = int(scene.spec.get("votes", self.votes))
             if self.seen > scene.settle_frames and len(self.readings) < votes:
@@ -255,28 +247,6 @@ class MatchTracker:
                     self.frames.append(frame)
             if len(self.readings) >= votes:
                 self._commit(now)
-
-        if self.replay_menus and scene is None:
-            try:
-                # 一覧・確認の画面のすぐ (3秒以内) あとの暗転。暗転が続く間は時刻を更新する
-                if now - self.replay_menu_at < 3 or now - self.replay_dark_at < 1:
-                    import cv2
-                    # 画面の真ん中だけで見る (隅のワイプやロード中のマークで明るさが変わらないように)
-                    if (cv2.cvtColor(frame[270:810, 480:1440], cv2.COLOR_BGR2GRAY) < 30).mean() > 0.9:
-                        self.replay_dark_at = now
-                if any(d.detect(frame) for d in self.replay_menus):
-                    if now - self.replay_menu_at > 30:
-                        say("リプレイ", "メモリープレイヤーの一覧の画面です (このあと「再生する」で暗転してすぐ始まった試合は記録しません)")
-                    self.replay_menu_at = now
-                    m = self.match
-                    if m and m.get("result") and not m.get("_replay")                             and not ({"personal", "scoreboard"} & m.get("_scenes", set())):
-                        # 勝ち負けのあと、自分の成績もリザルト表も出ないまま一覧に戻った = 今見ていたのはリプレイ
-                        # (本物の試合は、成績の画面を通ってロビーに戻る)
-                        m["_replay"] = True
-                        say("リプレイ", "勝ち負けのあと成績の画面を通らずにメモリープレイヤーの一覧に戻ったので、"
-                                       "今の試合はリプレイでした。記録しません")
-            except Exception:
-                pass
 
         if self.replay_detectors and scene is None and now - self.replay_checked >= 1.0:
             self.replay_checked = now
@@ -419,6 +389,10 @@ class MatchTracker:
         if differ:
             say("注意", "リザルト表の自分の行が自分の成績の画面と違います。成績の画面のほうを使います: " + ", ".join(differ))
         self.match.setdefault("_scenes", set()).add(scene.name)
+        if scene.name in REAL_ONLY and self.match.get("_replay"):
+            # リプレイは勝ち負け (旗) の画面までで、自分の成績の画面より先には行かない → これは本物の試合
+            self.match.pop("_replay", None)
+            say("リプレイ", f"{_SCENE_JA.get(scene.name, scene.name)}が出たので、リプレイではなく本物の試合です。記録します")
         if scene.rows and self.best_frame is not None:
             self._start_names(scene, list(self.frames or [self.best_frame]), values)
             self.close_after_names = True
@@ -556,12 +530,16 @@ class MatchTracker:
                 say("結果", "自分の成績 (リザルト表の自分の行): " + _summary({**{k: m.get(k) for k in ("mode", "rule", "stage", "weapon")}, **{k: v.get(k) for k in ("kill", "death", "special")}, "result": None})
                     .removeprefix("? / ") + (f" / 塗り {v['paint']}p" if v.get("paint") is not None else ""))
                 self._said("mode", "rule", "stage", "weapon", "kill", "death", "special", "paint")
-        elif name in ("xpower", "xp_measure"):
+        elif name in ("xpower", "xp_measure", "xp_measure_done"):
             if v.get("xp") is not None:
-                say("結果", f"Xパワー: {v['xp']}" + ("　(計測完了)" if name == "xp_measure" else ""))
+                say("結果", f"Xパワー: {v['xp']}" + ("　(計測完了)" if name == "xp_measure_done" else ""))
                 self._said("xp")
             else:
                 say("結果", "Xパワー: 計測中 (まだ数字は出ません)")
+        elif name == "xp_rank":
+            say("結果", f"現在の順位: {v['xrank']}位" if v.get("xrank") is not None else "現在の順位: 読めませんでした")
+            if v.get("xrank") is not None:
+                self._said("xrank")
         else:
             say(name, str(v))
 
@@ -645,6 +623,13 @@ class MatchTracker:
     def _flush(self, reason: str):
         """今の試合を終わりにする。名前をまだ読んでいるときは、見張りを止めずに「名前待ち」にして先へ進む"""
         self.close_after_names = False
+        m = self.match
+        if m.get("result") and not m.get("_replay") and not (REAL_ONLY & m.get("_scenes", set())) \
+                and self.replay_seen >= m.get("_t", 0) - REPLAY_NEAR:
+            # 再生の表示を消してリプレイを見ていた (目印が見えない) とき: 勝ち負けのあと成績の画面を通らずに終わった
+            m["_replay"] = True
+            say("リプレイ", "メモリープレイヤーを見ていたあと、勝ち負けのあと自分の成績の画面が出ないまま終わったので、"
+                           "リプレイの試合とみなします")
         if not self.match.get("result") and self._played() and not self.match.get("_draw") \
                 and not self.match.get("_replay"):
             # 試合の画面を見ていたのに、勝ち負けが出ないまま終わった = 通信切断などの無効試合
