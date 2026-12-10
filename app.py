@@ -122,6 +122,21 @@ def reread(cfg, path):
     print(f"{path.name}: {len(rows)}試合 / {changed}か所 更新しました")
 
 
+def start_sheet_update():
+    """スプシの統計のタブを、⚙設定 に合わせて裏で新しい版にする (記録はそのまま進む)"""
+    import threading
+
+    def run():
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent / "tools"))
+            import dashboard
+            dashboard.auto_update(lambda m: say("スプシ", m))
+        except BaseException as e:  # sheets.call は送れないと SystemExit を出す
+            say("スプシ", f"統計のタブの自動更新ができませんでした ({type(e).__name__}: {e})。記録には影響ありません")
+
+    threading.Thread(target=run, daemon=True, name="sheet-update").start()
+
+
 def sheets_tool(cfg, upload: bool, csv_path: str | None = None, sheet: str | None = None, start: int = 1):
     import csv
     gs, columns = dict(cfg.get("google_sheets", {})), cfg["columns"]
@@ -223,6 +238,8 @@ def main():
         try:
             if gs.get("method", "apps_script") == "apps_script":
                 sinks.append(AppsScriptSink(gs, columns))
+                if not args.video:
+                    start_sheet_update()
             else:
                 sinks.append(SheetsSink(gs, columns))
         except Exception as e:

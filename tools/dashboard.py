@@ -12,11 +12,12 @@
 """
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from sheets import ARCHIVE, call, sheet_names, upload_archive  # noqa: E402
+from sheets import ARCHIVE, call, config, sheet_names, upload_archive  # noqa: E402
 
 N = 3000  # 何行目まで見るか (1シーズン100試合で約7年分)
 GREEN, RED, BLUE, PURPLE = "#43a047", "#e53935", "#1e88e5", "#8e24aa"
@@ -53,7 +54,7 @@ def a1(r, c):
 #  L 勝ち(1/0) M 新しい順の番号 N シーズン O 古い順の番号 P 時(0-23) Q 曜日(1=月)
 #  R モードごとの新しい順 S 直近20試合の勝率 T プラベ会の始まり U 会の番号 V プラベ以外の新しい順
 #  W..AK 自分・味方・敵の名前とブキ (元シートの J..Y)
-#  _計算X だけ: AL..AV (下の calcx_extra)。どちらも AX = シーズン一覧 (各タブのプルダウンの候補)
+#  _計算X だけ: AL..AW (下の calcx_extra)、AY 予定の WAVE の何戦目。どちらも AX = シーズン一覧 (各タブのプルダウンの候補)
 # ==================================================================
 CALC, CALCX = "_計算", "_計算X"
 C_LIVE, CX = ref(CALC), ref(CALCX)
@@ -63,7 +64,7 @@ CMAP = {c: col_letter(23 + k) for k, c in enumerate(COPY_SRC)}  # J->W ... Y->AK
 CALC_HDR = ["日時", "モード", "ルール", "ステージ", "勝敗", "キル", "デス", "SP", "塗り", "自分ブキ", "XP", "勝ち", "新しい順", "シーズン",
             "古い順", "時", "曜日", "モード内の新しい順", "直近20の勝率", "プラベ会の始まり", "プラベ会の番号", "プラベ以外の新しい順",
             "自分", "味方1", "味方2", "味方3", "敵1", "敵2", "敵3", "敵4", "味方1ブキ", "味方2ブキ", "味方3ブキ", "敵1ブキ", "敵2ブキ", "敵3ブキ", "敵4ブキ"]
-CALCX_HDR = CALC_HDR + ["会の種類", "inkWave開催", "WAVEの始まり", "WAVE", "何戦目", "30分の枠", "会(表)", "会の種類(表)", "会の開始", "開催の基準日", "開催番号"]
+CALCX_HDR = CALC_HDR + ["会の種類", "inkWave開催", "WAVEの始まり", "WAVE", "何戦目", "30分の枠", "会(表)", "会の種類(表)", "会の開始", "開催の基準日", "開催番号", "予定のWAVE"]
 def _team():
     from sheets import config
     try:
@@ -90,6 +91,50 @@ def _ink_tag():
 
 INK_TAG = _ink_tag()
 SES = 500  # 会の表の行数
+
+# ---- inkWave の予定表 (library/inkwave.json) ----
+SCHED = "_inkWave予定"  # 予定の WAVE を1行ずつ並べた隠しシート: A 開催 B 日付 C 何日目 D WAVE E 始まり F 30分の枠 (_計算X の AQ と同じ数)
+SCHED_N = 2000
+
+
+def load_schedule():
+    """予定表を読んで、日付の入った開催ごとに [(開催名, [(日付, 何日目, WAVE, 始まりの datetime), ...]), ...] を返す"""
+    import datetime as dt
+    p = Path(os.environ.get("SPLALOG_INKWAVE") or Path(__file__).resolve().parent.parent / "library" / "inkwave.json")  # 試す時は別の予定表を指定できる
+    try:
+        events = json.loads(p.read_text(encoding="utf-8")).get("events", [])
+    except Exception as e:
+        print("inkWave の予定表を読めませんでした:", e)
+        return []
+    out = []
+    for ev in events:
+        if not (ev.get("from") and ev.get("to")):
+            continue
+        d, end = dt.date.fromisoformat(ev["from"]), dt.date.fromisoformat(ev["to"])
+        skip, days = set(ev.get("skip") or []), ev.get("days") or {}
+        waves, n = [], 0
+        while d <= end:
+            times = days.get("月火水木金土日"[d.weekday()]) or []
+            if times and d.isoformat() not in skip:
+                n += 1
+                for k, hm in enumerate(sorted(times), 1):
+                    h, m = (int(x) for x in hm.split(":"))
+                    assert m in (0, 30), f"WAVE の始まりは 00 分か 30 分にしてください: {hm}"
+                    waves.append((d, n, k, dt.datetime(d.year, d.month, d.day, h, m)))
+            d += dt.timedelta(days=1)
+        if waves:
+            out.append((str(ev.get("name") or f"開催{len(out) + 1}"), waves))
+    return out
+
+
+def slot_key(t):
+    """datetime → _計算X の AQ (30分の枠) と同じ数。枠は WAVE の始まりの 5 分前から 25 分後まで"""
+    import datetime as dt
+    serial = (t - dt.datetime(1899, 12, 30)).total_seconds() / 86400
+    return round(serial * 48) - 1
+
+
+SCHEDULE = load_schedule()
 
 
 def season_of(t):  # 日時 t (式) → "2026春" など。シーズンは 3/6/9/12 月の 9:00 に切り替わる
@@ -160,18 +205,19 @@ def calcx_extra():
     ses = lambda c: xr(c, 2, SES)  # noqa: E731
     # 会の種類: チームタグがいて ルールが2種類以上 (か1試合だけ) → inkWave、
     #          タグがいるか 味方の上位3人で75%以上 → 対抗戦、それ以外 → ランダム対抗戦
-    kind = (f'MAP({ses("AR")},LAMBDA(i,IF(i="","",LET(g,COUNTIF({U},i),'
+    kind = (f'MAP({ses("AR")},LAMBDA(i,IF(i="","",IF(COUNTIFS({U},i,{xr("AW")},">0")>0,"inkWave",LET(g,COUNTIF({U},i),'
             f'tg,COUNTIFS({U},i,{xr("W")},"{INK_TAG}")+COUNTIFS({U},i,{xr("X")},"{INK_TAG}"),'
             f'rv,COUNTUNIQUE(FILTER({xr("C")},{U}=i)),'
             f'nm,TOCOL(FILTER({{{xr("X")},{xr("Y")},{xr("Z")}}},{U}=i),1),nf,FILTER(nm,nm<>"",ISERROR(FIND("?",nm))),'
             f'u,UNIQUE(nf),c,ARRAYFORMULA(MMULT(--(u=TRANSPOSE(nf)),SEQUENCE(ROWS(nf),1,1,0))),'
             f'top,SUM(ARRAY_CONSTRAIN(SORT(c,1,FALSE),3,1)),'
-            f'IF(AND(tg>0,OR(rv>=2,g<=1)),"inkWave",IF(OR(tg>0,IFERROR(top/ROWS(nf),0)>=0.75),"対抗戦","ランダム対抗戦"))))))')
+            f'IF(AND(tg>0,OR(rv>=2,g<=1)),"inkWave",IF(OR(tg>0,IFERROR(top/ROWS(nf),0)>=0.75),"対抗戦","ランダム対抗戦")))))))')
     return [
         # AL: 会の種類。ただし inkWave の会でも、同じ30分の枠に同じルールが2回あれば (3本勝負ではルールが被らない)
-        #     WAVE の後の練習試合なので「対抗戦」にする
+        #     WAVE の後の練習試合なので「対抗戦」にする。予定表の日の会で、予定の WAVE の外の試合も「対抗戦」
         (f'=ARRAYFORMULA(IF({U}="","",LET(ty,IFERROR(VLOOKUP({U},{CX}AR2:AS{SES},2,FALSE),""),'
-         f'IF((ty="inkWave")*(COUNTIFS({xr("U")},{U},{xr("AQ")},{xr("AQ")},{xr("C")},{xr("C")})>1),"対抗戦",ty))))'),
+         f'IF((ty="inkWave")*((COUNTIFS({xr("U")},{U},{xr("AQ")},{xr("AQ")},{xr("C")},{xr("C")})>1)'
+         f'+({xr("AW")}="")*(COUNTIFS({xr("U")},{U},{xr("AW")},">0")>0))>0,"対抗戦",ty))))'),
         f'=ARRAYFORMULA(IF({xr("AL")}<>"inkWave","",IFERROR(VLOOKUP({U},{CX}AR2:AV{SES},5,FALSE),"")))',          # AM
         # AN: WAVE の始まり。inkWave は 30分ごと (xx:00 / xx:30 ごろ) に WAVE が始まるので、:25 と :55 を境にした30分の枠で区切る
         (f'=ARRAYFORMULA(IF({xr("AL")}<>"inkWave","",IF(({U}<>{xr("U", 1, N - 1)})+'
@@ -185,7 +231,15 @@ def calcx_extra():
         (f'=MAP({ses("AR")},{ses("AS")},{ses("AT")},LAMBDA(i,ty,st,IF(ty<>"inkWave","",'
          f'MINIFS({ses("AT")},{ses("AS")},"inkWave",{ses("AT")},">="&(st-35),{ses("AT")},"<="&st))))'),           # AU
         f'=MAP({ses("AU")},LAMBDA(k,IF(k="","",MATCH(k,SORT(UNIQUE(FILTER({ses("AU")},{ses("AU")}<>""))),0))))',   # AV
+        # AW: 予定表の WAVE (_inkWave予定 の何番目の行か)。30分の枠 (AQ) が予定の WAVE と同じなら
+        f'=ARRAYFORMULA(IF({xr("AQ")}="","",IFERROR(MATCH({xr("AQ")},{ref(SCHED)}$F$2:$F${SCHED_N},0),"")))',
     ]
+
+
+def sched_battle_no():
+    """AY: 予定の WAVE の中で何戦目か (inkWave の試合だけ)"""
+    AW, AL = xr("AW"), xr("AL")
+    return f'=ARRAYFORMULA(IF(({AW}="")+({AL}<>"inkWave"),"",COUNTIFS({AW},{AW},{AL},"inkWave",{xr("O")},"<="&{xr("O")})))'
 
 
 # ==================================================================
@@ -383,16 +437,22 @@ def style_match_list(t, r, ncol):
 # 各タブ
 # ==================================================================
 def calc_tab(name, hdr, forms):
-    t = Tab(name, "#9e9e9e", None, rows=N, cols=50, grid=True)
+    t = Tab(name, "#9e9e9e", None, rows=N, cols=52, grid=True)
     t.put(1, 1, [hdr, forms])
     C = ref(name)  # AX: 記録のあるシーズン (新しい順)。各タブの「集計するシーズン」のプルダウンの候補
     t.put(1, 50, [["シーズン一覧"], ["今のシーズン"],
                   [f'=IFERROR(LET(u,UNIQUE(FILTER({C}N2:N{N},{C}N2:N{N}<>"")),SORT(u,MAP(u,LAMBDA(x,MINIFS({C}A2:A{N},{C}N2:N{N},x))),FALSE)),"")']])
-    t.fmt("A1:AV1", bold=True, bg="#eeeeee")
+    t.fmt("A1:AY1", bold=True, bg="#eeeeee")
     t.fmt(f"AT2:AU{N}", numfmt="yyyy/mm/dd hh:mm")
     t.fmt(f"A2:A{N}", numfmt="yyyy/mm/dd hh:mm")
     t.ops.append({"op": "freeze", "sheet": name, "rows": 1})
     t.ops.append({"op": "hide", "name": name})
+    return t
+
+
+def calcx_tab(S, ARC):
+    t = calc_tab(CALCX, CALCX_HDR, calc_formulas(CX, copy_mixed(S, ARC)) + calcx_extra())
+    t.put(1, 51, [["予定の何戦目"], [sched_battle_no()]])
     return t
 
 
@@ -788,23 +848,134 @@ def cleanup(src):
     upload_archive()
     print("整理しました:", sheet_names())
 
+def sched_tab():
+    """_inkWave予定: 予定表 (library/inkwave.json) の WAVE を1行ずつ並べた隠しシート"""
+    t = Tab(SCHED, "#9e9e9e", None, rows=SCHED_N, cols=6, grid=True)
+    rows = [["開催", "日付", "何日目", "WAVE", "始まり", "30分の枠"]]
+    for name, waves in SCHEDULE:
+        for d, n, k, st in waves:
+            rows.append([name, f"=DATE({d.year},{d.month},{d.day})", n, k,
+                         f"=DATE({st.year},{st.month},{st.day})+TIME({st.hour},{st.minute},0)", slot_key(st)])
+    assert len(rows) <= SCHED_N
+    t.put(1, 1, rows)
+    t.fmt("A1:F1", bold=True, bg="#eeeeee")
+    t.fmt(f"B2:B{SCHED_N}", numfmt="yyyy/mm/dd(ddd)")
+    t.fmt(f"E2:E{SCHED_N}", numfmt="yyyy/mm/dd hh:mm")
+    t.ops.append({"op": "move", "name": SCHED, "index": max(0, len(sheet_names()) - 1)})  # 新しく作ると今のタブの隣に入るので、いちばん後ろへ
+    t.ops.append({"op": "hide", "name": SCHED})
+    return t
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--src", default="試合記録")
-    ap.add_argument("--only", nargs="*")
-    ap.add_argument("--cleanup", action="store_true")
-    args = ap.parse_args()
-    if args.cleanup:
-        cleanup(args.src)
 
+def sched_range(i):
+    """i 番目の開催の、_inkWave予定 の中の行の範囲 (データの何番目から何番目か。1 から数える)"""
+    lo = 1 + sum(len(w) for _, w in SCHEDULE[:i])
+    return lo, lo + len(SCHEDULE[i][1]) - 1
+
+
+def inkwave_sched_tab(i):
+    """予定表のある開催のタブ。予定の WAVE を全部並べて、試合が無い WAVE は「不参加?」にする"""
+    name, waves = SCHEDULE[i]
+    lo, hi = sched_range(i)
+    NW = hi - lo + 1
+    t = Tab(f"🌊InkWave {name}", "#0277bd", 6 + INK_TABS + i + 1, calc=CX, rows=NW + 1400)
+    AW, AL, AY, L_ = xr("AW"), xr("AL"), xr("AY"), xr("L")
+    SD = lambda c: f"{ref(SCHED)}${c}$2:${c}${SCHED_N}"  # noqa: E731
+    ev_c = f'{AW},">={lo}",{AW},"<={hi}",{AL},"inkWave"'  # COUNTIFS の条件: この開催の inkWave の試合
+    inev = f'(ISNUMBER({AW})*({AW}>={lo})*({AW}<={hi})*({AL}="inkWave"))'  # 同じ条件の 1/0 の列
+    d0, d1 = waves[0][0], waves[-1][0]
+    t.put(1, 1, [[f"🌊 inkWave {name} (チーム: {TEAM_TAG})"],
+                 ["予定 →", f"{d0:%Y/%m/%d} 〜 {d1:%m/%d}  {waves[-1][1]}日 / {NW} WAVE",
+                  f'="今日までの WAVE "&COUNTIFS({SD("E")},"<="&NOW(),{SD("A")},{q(name)})&"  (参加 "&(COUNTIF(C{24}:C{23 + NW},"?*")-COUNTIF(C{24}:C{23 + NW},"不参加?"))&")"'],
+                 ["予定表 (library/inkwave.json) の時間帯にやったプラベを inkWave の試合にしています。WAVE の始まりの5分前から25分後までに始まった試合を、その WAVE の試合に数えます。"
+                  "同じ WAVE で同じルールを2回やったら練習試合として外します。試合が無い WAVE は「不参加?」(自分が出ていないだけか、録画が無かっただけかもしれません)。"]])
+    t.fmt("A1:P1", merge=True, size=18, bold=True, bg="#01579b", color="#ffffff")
+    t.fmt("A2", bold=True, align="right"); t.fmt("B2", bold=True, color="#01579b"); t.fmt("C2:P2", merge=True, bold=True, color="#01579b")
+    t.fmt("A3:P3", merge=True, color="#616161", wrap=True, size=9)
+    t.ops.append({"op": "height", "sheet": t.name, "row": 3, "h": 34})
+    # --- WAVE の一覧 (row 23〜): 予定の WAVE を全部 (まだ来ていない WAVE は空) ---
+    WR = 23
+    ks = f"SEQUENCE({NW},1,{lo})"
+
+    def wm(body):
+        return f'=IFERROR(MAP({ks},LAMBDA(k,IF(INDEX({SD("E")},k)>NOW(),"",{body}))),"")'
+
+    def battle(j):
+        return (f'IFERROR(LET(r,FILTER(HSTACK({xr("C")},{xr("D")},{xr("E")}),{AW}=k,{AY}={j}),'
+                f'SUBSTITUTE(INDEX(r,1,1),"ガチ","")&" / "&INDEX(r,1,2)&"  "&IF(INDEX(r,1,3)="WIN","○","×")),"")')
+    n_, wins, loses = f'COUNTIFS({AW},k,{AL},"inkWave")', f'COUNTIFS({AW},k,{AL},"inkWave",{L_},1)', f'COUNTIFS({AW},k,{AL},"inkWave",{L_},0)'
+    opp = f'TEXTJOIN("・",TRUE,UNIQUE(TOCOL(FILTER(HSTACK({xr("AA")},{xr("AB")},{xr("AC")},{xr("AD")}),{AW}=k,{AL}="inkWave"),1)))'
+    mem = f'TEXTJOIN("・",TRUE,UNIQUE(TOCOL(ARRAYFORMULA(REGEXREPLACE(FILTER(HSTACK({xr("X")},{xr("Y")},{xr("Z")}),{AW}=k,{AL}="inkWave"),"^.*?[_.]","")),1)))'
+    t.put(WR - 1, 1, [["WAVE の結果 (予定の順)"], ["日目-WAVE", "日時", "結果", "スコア", "1戦目 (指定ルール)", "2戦目", "3戦目", "相手 (名前)", "味方 (自分以外)"],
+                      [f'=MAP({ks},LAMBDA(k,INDEX({SD("C")},k)&"-"&INDEX({SD("D")},k)))',
+                       f'=MAP({ks},LAMBDA(k,TEXT(INDEX({SD("E")},k),"m/d(ddd) hh:mm")))',
+                       wm(f'IF({n_}=0,"不参加?",IF({wins}>=2,"WIN",IF({loses}>=2,"LOSE","?")))'),
+                       wm(f'IF({n_}=0,"",{wins}&" - "&{loses})'),
+                       wm(battle(1)), wm(battle(2)), wm(battle(3)), wm(f'IF({n_}=0,"",{opp})'), wm(f'IF({n_}=0,"",{mem})')]])
+    t.fmt(f"A{WR - 1}", bold=True, size=13)
+    t.fmt(f"A{WR}:I{WR}", bold=True, bg="#01579b", color="#ffffff", align="center")
+    t.fmt(f"A{WR + 1}:G{WR + NW}", align="center"); t.fmt(f"H{WR + 1}:I{WR + NW}", wrap=True, size=9)
+    t.color_text(f"C{WR + 1}:C{WR + NW}", "WIN", GREEN)
+    t.color_text(f"C{WR + 1}:C{WR + NW}", "LOSE", RED)
+    t.color_text(f"C{WR + 1}:C{WR + NW}", "不参加?", "#9e9e9e")
+    # --- まとめ (row 5) ---
+    wl_rng = f"C{WR + 1}:C{WR + NW}"
+    bw, bt = f'COUNTIFS({ev_c},{L_},1)', f'(COUNTIFS({ev_c},{L_},1)+COUNTIFS({ev_c},{L_},0))'
+    t.put(5, 1, [["参加した WAVE", "WAVE 勝", "WAVE 負", "WAVE 勝率%", "バトル", "勝", "負", "バトル勝率%", "平均キル", "平均デス", "結果不明の WAVE", "不参加? の WAVE"],
+                 [f'=COUNTIF({wl_rng},"?*")-L6', f'=COUNTIF({wl_rng},"WIN")', f'=COUNTIF({wl_rng},"LOSE")',
+                  '=IFERROR(ROUND(100*B6/(B6+C6),1),"")', f"={bt}", f"={bw}", f'=COUNTIFS({ev_c},{L_},0)',
+                  '=IFERROR(ROUND(100*F6/E6,1),"")', f'=IFERROR(ROUND(AVERAGEIFS({xr("F")},{ev_c}),1),"")',
+                  f'=IFERROR(ROUND(AVERAGEIFS({xr("G")},{ev_c}),1),"")', f'=COUNTIF({wl_rng},"?")', f'=COUNTIF({wl_rng},"不参加?")']])
+    t.fmt("A5:L5", bold=True, bg="#0277bd", color="#ffffff", align="center", wrap=True)
+    t.fmt("A6:L6", bold=True, size=16, align="center", border="#b3e5fc")
+    t.grad("D6"); t.grad("H6")
+    # --- ルール別 (row 8) ---
+    rrows = [["ルール", "バトル", "勝率%", "1戦目 (指定)", "勝率%", "2・3戦目 (選択)", "勝率%"]]
+    for r_ in RULES + ["ナワバリバトル"]:
+        base = f'{ev_c},{xr("C")},{q(r_)}'
+
+        def wr(extra=""):
+            w_, t_ = f'COUNTIFS({base}{extra},{L_},1)', f'(COUNTIFS({base}{extra},{L_},1)+COUNTIFS({base}{extra},{L_},0))'
+            return [f"={t_}", f"={rate(w_, t_)}"]
+        rrows.append([r_.replace("ガチ", "")] + wr() + wr(f',{AY},1') + wr(f',{AY},">=2"'))
+    t.put(8, 1, rrows)
+    t.fmt("A8:G8", bold=True, bg="#0277bd", color="#ffffff", align="center", wrap=True)
+    t.fmt("A9:G13", align="center", border="#b3e5fc"); t.fmt("A9:A13", bold=True, bg="#e1f5fe")
+    for rng in ("C9:C13", "E9:E13", "G9:G13"):
+        t.grad(rng)
+    # --- ステージ別 (row 8, 右) ---
+    t.put(8, 9, [[f'=IFERROR(QUERY(ARRAYFORMULA({{{xr("D")},{L_},{inev}}}),"select Col1, count(Col1), avg(Col2)*100 where Col3 = 1 and Col1 <> \'\' '
+                  f'group by Col1 order by count(Col1) desc label Col1 \'ステージ\', count(Col1) \'バトル\', avg(Col2)*100 \'勝率%\'",0),"")']])
+    t.fmt("I8:K8", bold=True, bg="#0277bd", color="#ffffff", align="center")
+    t.fmt("I9:K16", align="center"); t.fmt("K9:K16", numfmt="0.#"); t.grad("K9:K16")
+    # --- メンバー別 (row 8, 右端) ---
+    memq = ";".join(f'REGEXREPLACE({xr(c)},"^.*?[_.]",""),{L_},{inev}' for c in ("W", "X", "Y", "Z"))
+    t.put(8, 13, [[f'=IFERROR(ARRAYFORMULA(QUERY({{{memq}}},"select Col1, count(Col1), avg(Col2)*100 where Col3 = 1 and Col1 <> \'\' and not Col1 contains \'?\' '
+                   f'group by Col1 order by count(Col1) desc label Col1 \'出場メンバー\', count(Col1) \'出場\', avg(Col2)*100 \'勝率%\'",0)),"")']])
+    t.fmt("M8:O8", bold=True, bg="#0277bd", color="#ffffff", align="center")
+    t.fmt("M9:O18", align="center"); t.fmt("O9:O18", numfmt="0.#"); t.grad("O9:O18")
+    # --- 全バトル (古い順) ---
+    R0 = WR + NW + 3
+    t.put(R0, 1, [["全バトル (古い順)"], ["日目-WAVE", "何戦目"] + MATCH_HDR])
+    wv = f'ARRAYFORMULA(IFERROR(VLOOKUP({AW},HSTACK(SEQUENCE({SCHED_N - 1}),{SD("C")}&"-"&{SD("D")}),2,FALSE),""))'
+    cols = [wv, AY] + match_cols()
+    t.put(R0 + 2, 1, [[f'=IFERROR(SORT(FILTER(HSTACK({",".join(cols)},{xr("O")}),{inev}=1),{len(cols) + 1},TRUE),"")']])
+    t.fmt(f"A{R0}", bold=True, size=13)
+    style_match_list(t, R0 + 1, len(cols))
+    t.fmt(f"{col_letter(len(cols) + 1)}{R0 + 2}:{col_letter(len(cols) + 1)}{R0 + 1500}", color="#ffffff")  # 並べ替え用の番号を隠す
+    t.ops.append({"op": "freeze", "sheet": t.name, "rows": 0})
+    return t
+
+
+def build_tabs(src="試合記録", only=None):
+    """作るタブを順に並べて返す (only: 名前にその字を含むタブだけ)"""
     def want(name):
-        return not args.only or any(o in name for o in args.only)
+        return not only or any(o in name for o in only)
 
-    S, ARC = ref(args.src), ref(ARCHIVE)
+    S, ARC = ref(src), ref(ARCHIVE)
     builders = [
         (CALC, lambda: calc_tab(CALC, CALC_HDR, calc_formulas(C_LIVE, copy_live(S)))),
-        (CALCX, lambda: calc_tab(CALCX, CALCX_HDR, calc_formulas(CX, copy_mixed(S, ARC)) + calcx_extra())),
+        (SCHED, sched_tab),  # _計算X の式が参照するので先に作る
+        (CALCX, lambda: calcx_tab(S, ARC)),
         ("ダッシュボード", dashboard_tab),
         ("Xマッチ", xmatch_tab),
         ("ルール", rules_tab),
@@ -813,13 +984,154 @@ def main():
         ("シーズン", seasons_tab),
         ("プラベ", private_tab),
     ]
-    tabs = [build() for key, build in builders if want(key)]
+    tabs = [build() for key, build in builders if want(key) or (key == SCHED and (want(CALCX) or want("InkWave")))]
     for ev in range(1, INK_TABS + 1):
         name = f"🌊InkWave{'①②③④⑤⑥⑦⑧⑨'[ev - 1]}"
         if want("InkWave") or want(name):
             tabs.append(inkwave_tab(ev))
+    for i, (name, _) in enumerate(SCHEDULE):
+        if want("InkWave") or want(name):
+            tabs.append(inkwave_sched_tab(i))
+    return tabs
+
+
+# ==================================================================
+# ⚙設定: 統計のタブの自動更新 (アプリの起動時に、新しい版になったタブを作り直す)
+# ==================================================================
+SETTINGS = "⚙設定"
+M_ON = "変わったタブを作り直す"
+M_OFF = "しない"
+A_YES, A_NO, A_NOW = "する", "しない", "次の起動で作り直す"
+ROW0 = 7          # タブの表の1行目 (見出しは6行目)
+MAX_TABS = 40
+
+
+def tab_hash(t):
+    """タブの中身 (式・書式) の版。並べ替え (move) は数えない"""
+    import hashlib
+    ops = [o for o in t.ops if o.get("op") != "move"]
+    return hashlib.sha1(json.dumps(ops, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:10]
+
+
+def read_settings(names):
+    """⚙設定 を読む (無ければ作る)。(自動更新, 全部作り直すか, {タブ: [自動, 状態, 作った日時, 版]})"""
+    if SETTINGS not in names:
+        t = Tab(SETTINGS, "#757575", None, rows=ROW0 + MAX_TABS + 5, cols=8)
+        t.put(1, 1, [["⚙ このスプレッドシートの設定 (SplaLog)"], [""],
+                     ["統計のタブの自動更新", M_ON, "SplaLog を起動した時に、新しい版になった統計のタブを作り直します (作り直したタブに自分で書き込んだ所は消えます)。"
+                      "自分で書き込んで残したいタブは、下の表の「自動で作り直す」を「しない」にしてください。「しない」にすると、どのタブも自動では作り直しません。"],
+                     ["次の起動で全部作り直す", A_NO, "「する」にすると、次の起動で全部のタブを作り直して、「しない」に戻ります。"
+                      "試合記録・過去の録画・📝備考 (プラベの備考) は消えません。"]])
+        t.put(6, 1, [["タブ", "自動で作り直す", "状態", "最後に作り直した日時", "版"]])
+        t.fmt("A1:E1", merge=True, size=16, bold=True, bg="#424242", color="#ffffff")
+        t.fmt("A3:A4", bold=True, align="right"); t.fmt("B3:B4", bg="#fff9c4", bold=True)
+        t.fmt("C3:E3", merge=True, wrap=True, size=9, color="#616161"); t.fmt("C4:E4", merge=True, wrap=True, size=9, color="#616161")
+        t.fmt("A6:E6", bold=True, bg="#616161", color="#ffffff", align="center")
+        t.fmt(f"B{ROW0}:B{ROW0 + MAX_TABS}", bg="#fff9c4", align="center")
+        t.fmt(f"E{ROW0}:E{ROW0 + MAX_TABS}", color="#9e9e9e", size=8)
+        t.op("validate", a1="B3", values=[M_ON, M_OFF])
+        t.op("validate", a1="B4", values=[A_NO, "する"])
+        t.op("validate", a1=f"B{ROW0}:B{ROW0 + MAX_TABS}", values=[A_YES, A_NO, A_NOW])
+        t.ops.append({"op": "height", "sheet": SETTINGS, "row": 3, "h": 48})
+        t.ops.append({"op": "height", "sheet": SETTINGS, "row": 4, "h": 34})
+        t.op("widths", col=1, widths=[190, 170, 330, 150, 90])
+        t.ops.append({"op": "move", "name": SETTINGS, "index": len(names)})
+        t.send()
+    res = call([{"op": "get", "sheet": SETTINGS, "a1": "B3:B4"},
+                {"op": "get", "sheet": SETTINGS, "a1": f"A{ROW0}:E{ROW0 + MAX_TABS}"}], quiet=True)
+    (mode,), (full,) = res[0]["result"]
+    rows = {r[0]: list(r[1:]) for r in res[1]["result"] if r[0]}
+    return mode or M_ON, full == "する", rows
+
+
+def write_settings(rows, order, full_done=False):
+    vals = [[n] + rows[n] for n in order][:MAX_TABS]
+    vals += [[""] * 5] * (MAX_TABS + 1 - len(vals))
+    ops = [{"op": "values", "sheet": SETTINGS, "row": ROW0, "col": 1, "values": vals}]
+    if full_done:
+        ops.append({"op": "values", "sheet": SETTINGS, "row": 4, "col": 2, "values": [[A_NO]]})
+    call(ops, quiet=True)
+
+
+def now_text():
+    import datetime as dt
+    return dt.datetime.now().strftime("%Y/%m/%d %H:%M")
+
+
+def fix_header(log):
+    """試合記録の見出しの行に、新しく増えた列の名前を書き足す (今ある見出しが同じ並びの時だけ)"""
+    cfg = config()
+    sheet = (cfg.get("google_sheets") or {}).get("worksheet") or "試合記録"
+    want = list((cfg.get("columns") or {}).keys())
+    r = call([{"op": "get", "sheet": sheet, "a1": "1:1"}], quiet=True)[0]
+    if not r.get("ok") or not want:
+        return
+    have = [c for c in (r["result"] or [[]])[0]]
+    while have and not have[-1]:
+        have.pop()
+    if have and len(have) < len(want) and have == want[:len(have)]:
+        call([{"op": "values", "sheet": sheet, "row": 1, "col": 1, "values": [want]}], quiet=True)
+        log(f"スプシの「{sheet}」の見出しに {'・'.join(want[len(have):])} を書き足しました")
+
+
+def auto_update(log=print):
+    """アプリの起動時に呼ぶ: ⚙設定 に合わせて、新しい版になったタブを作り直す"""
+    names = sheet_names()
+    mode, full, rows = read_settings(names)
+    if mode == M_OFF and not full:
+        log("スプシの統計のタブの自動更新はオフです (⚙設定)")
+        return
+    fix_header(log)
+    tabs = build_tabs()
+    done, kept = [], []
+    for t in tabs:
+        h = tab_hash(t)
+        auto, _, built, ver = ((rows.get(t.name) or []) + [""] * 4)[:4]
+        auto = auto or A_YES
+        changed = h != ver or t.name not in names
+        if full or auto == A_NOW or (changed and auto == A_YES):
+            t.send()
+            rows[t.name] = [A_YES if auto == A_NOW else auto, "最新 (" + ("作り直しました" if ver else "作りました") + ")", now_text(), h]
+            done.append(t.name)
+        elif changed:
+            rows[t.name] = [auto, "新しい版があります (自動で作り直さない設定)", built, ver]
+            kept.append(t.name)
+        else:
+            rows[t.name] = [auto, "最新", built, ver]
+    write_settings(rows, [t.name for t in tabs], full_done=full)
+    if done:
+        log(f"スプシの統計のタブを新しい版にしました: {'・'.join(done)}")
+    if kept:
+        log(f"スプシの統計のタブに新しい版がありますが、「しない」の設定なので作り直していません (⚙設定): {'・'.join(kept)}")
+
+
+def record_built(tabs):
+    """手で作り直した時も ⚙設定 の版を書いておく (次の起動でもう一度作り直さないように)"""
+    names = sheet_names()
+    _, _, rows = read_settings(names)
+    for t in tabs:
+        auto = (rows.get(t.name) or [A_YES])[0] or A_YES
+        rows[t.name] = [A_YES if auto == A_NOW else auto, "最新 (作り直しました)", now_text(), tab_hash(t)]
+    order = [t.name for t in build_tabs()]
+    write_settings(rows, order + [n for n in rows if n not in order])
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--src", default="試合記録")
+    ap.add_argument("--only", nargs="*")
+    ap.add_argument("--cleanup", action="store_true")
+    ap.add_argument("--auto", action="store_true", help="アプリの起動時と同じ自動更新を試す (⚙設定 に合わせて、変わったタブだけ)")
+    args = ap.parse_args()
+    if args.auto:
+        return auto_update()
+    if args.cleanup:
+        cleanup(args.src)
+    tabs = build_tabs(args.src, args.only)
     for t in tabs:
         t.send()
+    if args.src == "試合記録":
+        record_built(tabs)
     print("完了", sheet_names())
 
 
