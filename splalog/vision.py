@@ -11,6 +11,11 @@ MAX_UNKNOWN = 300  # 読めなかった絵の見本は、種類ごとにこの�
 import cv2
 import numpy as np
 
+# OpenCV は何も指定しないと CPU のコアを全部使う。ランプ・名前を比べる瞬間に何コアも一気に取り、
+# 配信 (OBS) の音が途切れる。2つまでにしても読む速さは変わらない (12/01 の配信の録画で測った)
+CV_THREADS = 2
+cv2.setNumThreads(CV_THREADS)
+
 ROOT = Path(__file__).resolve().parent.parent
 
 

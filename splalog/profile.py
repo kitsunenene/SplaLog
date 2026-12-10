@@ -59,6 +59,13 @@ class SceneReader:
         self.me = me  # 自分のプレイヤー名 (ラベル名)。メンバー表から自分を除くのに使う
         self.spec = spec
         self.detector = SceneDetector(name, spec["detect"])
+        # "variants": 同じ画面の別の形 (例: 表彰が無いときの自分の成績の画面は、成績の行が下にずれる)。
+        # [{"detect": {...}, "shift": {"dy": 111, "fields": [...]}}]。ふつうの形で見つからないときに試す
+        self.variants = [(SceneDetector(name, v["detect"]), v.get("shift") or {}) for v in spec.get("variants", [])]
+        # "after": ["judge", ...], "after_sec": 20 → その画面を見てから after_sec 秒の間だけ、別の形を探す
+        self.variant_windows = [(v.get("after") or [], float(v.get("after_sec", 0))) for v in spec.get("variants", [])]
+        if self.variants:
+            self.detector = _AnyDetector(self.detector, self.variants)
         self.starts_match = bool(spec.get("starts_match"))
         self.save_screenshot = bool(spec.get("save_screenshot"))
         self.fields = spec.get("fields", {})
@@ -172,8 +179,13 @@ class SceneReader:
         if self.spec["detect"].get("label_as"):
             # どのお手本に一致したか (WIN / LOSE) をそのまま項目にする
             out[self.spec["detect"]["label_as"]] = self.detector.best(frame)[0]
+        shift = self.detector.shift(frame) if self.variants else {}
+        moved = set(shift.get("fields", []))
         for field, fspec in self.fields.items():
-            out.update(self._read_field(frame, field, fspec, fspec.get("roi")))
+            roi = fspec.get("roi")
+            if field in moved and roi:
+                roi = [roi[0] + shift.get("dx", 0), roi[1] + shift.get("dy", 0), roi[2], roi[3]]
+            out.update(self._read_field(frame, field, fspec, roi))
         if self.rows:
             idx = self.self_row(frame)
             if idx is not None:
@@ -241,6 +253,38 @@ class SceneReader:
             for key, _ in slots:
                 roster.seen(values.get(key))
             roster.save()
+
+
+class _AnyDetector:
+    """ふつうの形と、別の形 (variants) のどれかが出ていれば、その画面とみなす"""
+
+    def __init__(self, main: SceneDetector, variants: list):
+        self.main, self.variants = main, variants
+        self.on = [True] * len(variants)  # 別の形を探してよいか (見張りが、時間で入れたり切ったりする)
+
+    def __getattr__(self, k):  # roi・threshold など (calibrate.py が見る) は、ふつうの形のもの
+        return getattr(self.main, k)
+
+    def _alts(self):
+        return [(d, sh) for (d, sh), on in zip(self.variants, self.on) if on]
+
+    def detect(self, frame) -> bool:
+        return self.main.detect(frame) or any(d.detect(frame) for d, _ in self._alts())
+
+    def score(self, frame) -> float:
+        return max([self.main.score(frame)] + [d.score(frame) for d, _ in self._alts()])
+
+    def best(self, frame):
+        return self.main.best(frame)
+
+    def shift(self, frame) -> dict:
+        """このコマが別の形なら、そのずれ。ふつうの形なら {}"""
+        if self.main.detect(frame):
+            return {}
+        for d, sh in self._alts():
+            if d.detect(frame):
+                return sh
+        return {}
 
 
 def field_out(fspec: dict, default: str) -> str:

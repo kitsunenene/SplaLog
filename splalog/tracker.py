@@ -17,6 +17,7 @@ from .log import say, set_clock
 from .vision import ROOT, imwrite
 
 
+DRAW_MIN_PLAY = 30.0  # 試合の画面をこの秒数以上見ていて勝ち負けが出なかったら、無効試合 (通信切断など) とみなす (記録はしない)
 NAMES_WAIT = 90.0  # 名前待ちの試合は、名前を読み終わらなくてもこの秒数 (本当の時間) で記録する
 
 
@@ -360,6 +361,10 @@ class MatchTracker:
         return scene.name if scene else None
 
     def _detect(self, frame, now) -> SceneReader | None:
+        for r in self.readers:  # 別の形 (表彰が無い成績の画面など) は、決まった画面のあと決まった秒数だけ探す
+            if getattr(r, "variant_windows", None):
+                r.detector.on = [not after or any(now - self.committed_at.get(a, -1e9) <= sec for a in after)
+                                 for after, sec in r.variant_windows]
         if self.active and self.active.detector.detect(frame):
             return self.active
         for r in self.readers:
@@ -431,8 +436,14 @@ class MatchTracker:
                     self.match.setdefault("_more_shots", []).append(str(path).replace("\\", "/"))
                 except Exception as e:
                     say("注意", f"スクショを保存できません: {e}")
-        # 自分の行の位置から勝敗を補完 (勝ったチームが上4行)
-        if self.winner_on_top and values.get("_self_row") is not None and not self.match.get("result"):
+        # 試合の画面を見ていたのに、勝ち負けの画面もジャッジくんの旗も無いままリザルト表が出た = リザルトが出る無効試合
+        # → 自分の行の位置から勝ち負けを決めない (間違った勝ち負けになる)。記録しない
+        if scene.name == "scoreboard" and not self.match.get("result") and self._played() and now - self.play_last < 180:
+            if not self.match.get("_draw"):
+                say("判断", "勝ち負けの画面もジャッジくんの旗も無いままリザルト表が出ました。無効試合なので記録しません")
+            self.match["_draw"] = True
+        # 自分の行の位置から勝敗を補完 (勝ったチームが上4行)。試合の画面を見ていない (途中から見始めた) とき用
+        if self.winner_on_top and values.get("_self_row") is not None and not self.match.get("result") and not self.match.get("_draw"):
             self.match["result"] = "WIN" if values["_self_row"] < 4 else "LOSE"
             say("判断", f"勝ち負けの画面を見逃したので、リザルト表の自分の行の位置 ({'上 = 勝ったチーム' if values['_self_row'] < 4 else '下 = 負けたチーム'}) から {self.match['result']} とします")
         if scene.save_screenshot and self.shot_dir and self.best_frame is not None:
@@ -627,9 +638,20 @@ class MatchTracker:
         if paths:
             m["screenshot"] = " ; ".join(paths)
 
+    def _played(self) -> bool:
+        """今の試合で、試合の画面を DRAW_MIN_PLAY 秒以上見た"""
+        return self.play_first is not None and self.play_last - self.play_first >= DRAW_MIN_PLAY
+
     def _flush(self, reason: str):
         """今の試合を終わりにする。名前をまだ読んでいるときは、見張りを止めずに「名前待ち」にして先へ進む"""
         self.close_after_names = False
+        if not self.match.get("result") and self._played() and not self.match.get("_draw") \
+                and not self.match.get("_replay"):
+            # 試合の画面を見ていたのに、勝ち負けが出ないまま終わった = 通信切断などの無効試合
+            if reason == "終了":
+                say("判断", "試合の途中でアプリを閉じたので、この試合は記録しません")
+            else:
+                say("判断", "試合の画面のあと、勝ち負けが出ないまま試合が終わりました (通信切断などの無効試合)。記録しません")
         m, log = self.match, self.lamp_log
         self.match, self.lamp_log, self.play_first = {}, None, None
         if m:

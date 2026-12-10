@@ -411,6 +411,34 @@
           "threshold": 0.8
         }
       },
+      "variants": [
+        {
+          "_note": "表彰が1つも無いときの画面: 「ゲットした表彰」が無く、自分の成績の行が 111px 下に出る。成績の行のアイコン (白い所) で見分ける。アイコンは小さいので、勝ち負けの画面かジャッジくんの旗から after_sec 秒の間だけ探す (録画50試合で 15〜16秒後に出た)",
+          "after": ["judge", "judge_flag"],
+          "after_sec": 20,
+          "detect": {
+            "roi": [
+              1462,
+              391,
+              250,
+              26
+            ],
+            "template": "templates/personal_noaward.png",
+            "threshold": 0.75,
+            "pre": "white"
+          },
+          "shift": {
+            "dy": 111,
+            "fields": [
+              "paint",
+              "kill",
+              "death",
+              "special",
+              "weapon"
+            ]
+          }
+        }
+      ],
       "requires": {
         "scene": "judge",
         "within_sec": 150

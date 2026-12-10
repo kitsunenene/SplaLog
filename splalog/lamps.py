@@ -38,6 +38,7 @@ SIZES = (87, 88)          # 1 倍のときの絵の大きさ (87.4)
 HX, HY = 3, 4             # 決まった大きさで読むときに探すずれ (縦は録画ごとのずれ用)
 FREE_SIZES = range(78, 99)
 FREE_K = 30               # 大きさも探すとき、ほかの大きさでも比べる上位の数
+TMPL_CACHE = 1200          # 覚えておく縮小した絵の数 (1つ 約0.1MB。決まった大きさの 174種×4 は入る)
 TOP_K = 12                # 2段階で読むとき、細かく比べ直す上位の数
 FREE_HX = 12
 HALF = 66
@@ -93,7 +94,8 @@ class LampReader:
                 rgba = np.array(Image.open(p).convert("RGBA"))
             except Exception:
                 continue
-            self.arts[names[k].replace("/", "／")] = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA).astype(np.float32)
+            # 0〜255 の整数のまま持つ (小数にすると4倍の 174MB になる。使うときに小数にする)
+            self.arts[names[k].replace("/", "／")] = cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGRA)
         h = imread(ROOT / "library" / "lamp_hoko.png")
         if h is not None:
             self.hoko_t = h[..., :3].astype(np.float32)
@@ -103,13 +105,21 @@ class LampReader:
             self.hoko_t = None
 
     def tmpl(self, label: str, S: int):
+        """ブキの絵を S×S にしたもの (絵, 3色ぶんの形, 形, 形の画素数)。
+        作るのは軽いが何度も使うので覚えておく。覚えすぎないよう TMPL_CACHE 個までにして、古いものから忘れる"""
         k = (label, S)
-        if k not in self._t:
-            a = cv2.resize(self.arts[label], (S, S), interpolation=cv2.INTER_AREA)
+        got = self._t.get(k)
+        if got is None:
+            a = cv2.resize(self.arts[label].astype(np.float32), (S, S), interpolation=cv2.INTER_AREA)
             t = (a[..., :3] * (a[..., 3:] / 255)).astype(np.float32)
             w = (a[..., 3] > 100).astype(np.float32)
-            self._t[k] = (t, np.dstack([w] * 3), w, float(w.sum()))
-        return self._t[k]
+            got = (t, w, float(w.sum()))
+            if len(self._t) >= TMPL_CACHE:
+                for old in [x for x in self._t if x[0] != "scope"][:len(self._t) // 4]:
+                    del self._t[old]
+            self._t[k] = got
+        t, w, n = got
+        return t, cv2.merge([w, w, w]), w, n  # 3色ぶんの形は覚えずに毎回作る (覚えるとメモリーが 1.5倍)
 
     @staticmethod
     def region(f, i):
