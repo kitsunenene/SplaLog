@@ -45,10 +45,11 @@ HALF = 66
 GAP = 2.0                 # 1位と2位の差 (色の差の単位) がこれ以上の読みだけ数える
 MIN_SCORE = -60.0         # 1位でもこれより合っていなければ数えない (×や別の絵。画質の悪い録画は -50 ぐらいでも正しい)
 HOKO_SCORE = -30.0
-# スコープの有る無しの組 (無印 → スコープ付き)。ランプは地がチームの色なので、黒いスコープが見えるかで決選投票する
+# スコープの有る無しの組 (無印 → スコープ付き)。ランプは地がチームの色なので、スコープが見えるか (黒は暗さ・コラボのオレンジは色) で決選投票する
 SCOPED = dict(SCOPE_PAIRS)
 DARK_V = 0.75   # 地の色の明るさのこれ未満を「暗い」とする
 DARK_MIN = 0.15  # スコープの場所のうち暗い画素がこれ以上ならスコープ付き (録画で スコープ 0.2〜1.0 / 無印 0〜0.1)
+COLOR_MIN = 0.5  # 色の付いたスコープ (コラボ): スコープの色に近い画素がこれ以上ならスコープ付き (配信で 有 0.68〜0.77 / 無 0.27〜0.31)
 SOFT_MIN = 2              # 「差が小さい1位」を使うのに必要な回数 (LAMP_FRAMES 枚のうち)
 LAMP_FRAMES = 3           # ランプが見えたところから、1秒おきに読む枚数
 SENDOU = ROOT / "library" / "sendou"
@@ -194,7 +195,7 @@ class LampReader:
         return self._t[k]
 
     def scope_pick(self, f, i, plain: str, scoped: str) -> str | None:
-        """スコープの有る無しの組の決選投票: スコープの場所に、チームの色よりはっきり暗い画素 (黒いスコープ) があるか"""
+        """スコープの有る無しの組の決選投票: スコープの場所に、スコープが見えるか (黒いスコープは暗さ、色の付いたスコープは色で見る)"""
         R = self.region(f, i)
         if R is None:
             return None
@@ -209,15 +210,27 @@ class LampReader:
         team = (L[y:y + S, x:x + S] > 0) & (ws == 0) & (E[y:y + S, x:x + S] < 900)
         if team.sum() < 20:
             return None
-        vt = float(np.max(np.median(patch[team], axis=0)))  # チームの色の明るさ
+        col = np.median(patch[team], axis=0)  # チームの色
+        vt = float(np.max(col))  # その明るさ
+        ts = self.tmpl(scoped, S)[0]
+        scope_col = np.median(ts[core], axis=0)  # お手本のスコープの色
+        black = float(np.max(scope_col)) < DARK_V * vt
         v = patch.max(axis=2)
-        dark = 0.0
+        hit = 0.0
         for dy in range(-2, 3):  # ランプの絵は Sendou の絵と少しずれていることがある
             for dx in range(-2, 3):
                 m = np.roll(np.roll(core, dy, 0), dx, 1)
-                if m.any():
-                    dark = max(dark, float((v[m] < DARK_V * vt).mean()))
-        return scoped if dark >= DARK_MIN else plain
+                if not m.any():
+                    continue
+                if black:
+                    # 黒いスコープ (リッター4K など): チームの色よりはっきり暗い画素の割合
+                    hit = max(hit, float((v[m] < DARK_V * vt).mean()))
+                else:
+                    # 色の付いたスコープ (コラボのオレンジ): スコープの色とチームの色の、近いほうを1画素ずつ数える
+                    t = np.roll(np.roll(ts, dy, 0), dx, 1)
+                    near = np.linalg.norm(patch[m] - t[m], axis=1) < np.linalg.norm(patch[m] - col, axis=1)
+                    hit = max(hit, float(near.mean()))
+        return scoped if hit >= (DARK_MIN if black else COLOR_MIN) else plain
 
     def is_hoko(self, R) -> bool:
         if self.hoko_t is None:

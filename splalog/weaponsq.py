@@ -4,7 +4,7 @@
 53x53px で描いている。明るい所だけを切り抜くと、スパイガジェットの傘のような暗い部分が消えるので、
 四角をそのまま切り抜いて、同じ大きさのお手本と比べる。
 
-お手本: library/scoreboard.weapon_sq/<ブキ>/ (53x53)
+お手本: library/scoreboard.weapon_sq/<ブキ>/ (53x53)。色のまま比べる (12/11 まで白黒で比べていた)
   - sendou_*.png: Sendou.ink の絵を 53x53 に縮めたもの (どのブキにも1枚ある)。これだけで読む
     (録画から切り抜いたお手本 1565枚を足しても、答え合わせの57試合で結果は同じだった。12/11 に消した)
   - scope_mean.png: スコープの組だけ、録画から切り抜いたお手本の平均 (スコープの有る無しの見分け用)
@@ -38,10 +38,11 @@ SCOPE_BOX = {frozenset(("リッター4K", "4Kスコープ")): (20, 38, 14, 24),
              frozenset(("スプラチャージャーFRST", "スプラスコープFRST")): (20, 38, 13, 23)}
 
 
-def _gray(img: np.ndarray) -> np.ndarray:
-    if img.ndim == 3:
-        img = cv2.cvtColor(img[:, :, :3], cv2.COLOR_BGR2GRAY)
-    return img.astype(np.float32)
+def _color(img: np.ndarray) -> np.ndarray:
+    """色のまま (青・緑・赤の3色) で比べる。白黒にすると色違いのブキ (ヒュー・コラボのオレンジのスコープなど) が見分けにくい"""
+    if img.ndim == 2:
+        img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    return img[:, :, :3].astype(np.float32)
 
 
 class SquareIconLibrary:
@@ -70,15 +71,15 @@ class SquareIconLibrary:
             im = imread(p)
             if im is None:
                 continue
-            g = _gray(im)
-            if g.shape != (SIZE, SIZE):
+            g = _color(im)
+            if g.shape[:2] != (SIZE, SIZE):
                 g = cv2.resize(g, (SIZE, SIZE), interpolation=cv2.INTER_AREA)
             lab = dir_to_label(p.parent.name)
             (self.real_mean if p.name == "scope_mean.png" else self.sendou)[lab] = g
 
     def scores(self, region: np.ndarray) -> dict[str, tuple[float, tuple[int, int]]]:
         """ブキごとの点数と、その位置 (region の中の四角の左上)"""
-        g = _gray(region)
+        g = _color(region)
         out: dict[str, tuple[float, tuple[int, int]]] = {}
         if g.shape[0] < SIZE or g.shape[1] < SIZE:
             return out
@@ -91,7 +92,7 @@ class SquareIconLibrary:
         """スコープの組: スコープの場所が決めてあれば、そこだけを録画のお手本の平均と比べる。
         なければ Sendou の2枚の絵がはっきり違う場所だけで比べる"""
         box = SCOPE_BOX.get(frozenset((a, b)))
-        if box and a in self.real_mean and b in self.real_mean and square.shape == (SIZE, SIZE):
+        if box and a in self.real_mean and b in self.real_mean and square.shape[:2] == (SIZE, SIZE):
             x0, x1, y0, y1 = box
 
             def score(m):  # ±1px のずれは許す
@@ -107,7 +108,7 @@ class SquareIconLibrary:
         ta, tb = self.sendou.get(a), self.sendou.get(b)
         if ta is None or tb is None:
             return a
-        mask = cv2.dilate((np.abs(ta - tb) > 40).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        mask = cv2.dilate((np.abs(ta - tb).max(axis=2) > 40).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
         if mask.sum() < 5:
             return a
 
@@ -129,7 +130,7 @@ class SquareIconLibrary:
         if v1 < self.threshold:
             return None, v1
         if PARTNER.get(l1) == l2:
-            return self._scope_pick(_gray(square), l1, l2), v1
+            return self._scope_pick(_color(square), l1, l2), v1
         if v1 - v2 < self.gap:
             return None, v1
         return l1, v1
