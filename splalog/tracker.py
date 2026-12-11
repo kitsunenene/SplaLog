@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .profile import SceneReader, vote
-from .lamps import START_SEC
+from .lamps import LAMP_FRAMES
 from .log import say, set_clock
 from .vision import ROOT, imwrite
 
@@ -306,17 +306,17 @@ class MatchTracker:
                 had = self.lamp_log.t0
                 self.lamp_log.add(self.lamp_reader, frame, now)
                 if had is None and self.lamp_log.t0 is not None:
-                    say("試合中", "試合の画面です。イカランプで8人のブキを読んでいます"
-                        + ("" if self.lamp_log.fresh else " (開始の画面を見ていないので、試合の途中かもしれません。ランプの大きさも探して読みます)"))
+                    say("試合中", f"試合の画面です。イカランプを{LAMP_FRAMES}枚撮って、8人のブキを裏で読んでいます"
+                        + ("" if self.lamp_log.fresh else " (開始の画面を見ていないので、試合の途中かもしれません。ランプの大きさが変わっていたら読めません)"))
                     self._lamps_told = False
                     self._lamps_said = None  # 「8人のブキが分かりました」で出したブキ
-                    self._lamps_early = not self.lamp_log.fresh  # 途中から見始めたときは、開始直後の仮読みは無い
-                if not getattr(self, "_lamps_early", True) and now - self.lamp_log.t0 > START_SEC:
-                    self._lamps_early = True
+                    self._lamps_early = False
+                if not getattr(self, "_lamps_early", True) and self.lamp_log.frames >= LAMP_FRAMES and not self.lamp_log._busy:
+                    self._lamps_early = True  # 撮ったコマを読み終えた (このあとは読まない)
                     if not self._lamps_told:
                         left = sum(not self.lamp_log.decided(i) for i in range(8))
-                        say("試合中", f"開始{int(START_SEC)}秒の仮読み: {self._lamp_slots()}"
-                                     f"　(まだ決まっていない{left}人は、このあとも読みます)")
+                        say("試合中", f"イカランプの読み: {self._lamp_slots()}"
+                                     f"　(分からなかった{left}人のブキは、リザルト表で読みます)")
                 if not getattr(self, "_lamps_told", True) and all(self.lamp_log.decided(i) for i in range(8)):
                     self._lamps_told = True
                     self._lamps_said = self._lamp_weapons()

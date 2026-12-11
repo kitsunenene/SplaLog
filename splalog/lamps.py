@@ -4,8 +4,10 @@
 ランプの決まった位置に Sendou のブキの絵 (library/sendou/main-weapons) をカラーで重ね、
 絵の部分の色の差 + 「絵で隠れていない所はチーム色のはず」の差がいちばん小さいブキを選ぶ。
   - ランプの列の大きさは、カウントの状況でチームごとに変わる (勝っている方が大きい)。
-    試合開始直後は同点なので決まった大きさ (約87.4px) → 開始 START_SEC 秒のあいだに決まった大きさで読む
-  - そこで決まらなかったランプだけ、そのあと大きさも探して読み続ける
+    ランプは GO の前 (時計が 5:00 のまま、ステージを見渡している間) から見えていて、そのときは同点なので決まった大きさ (約88px)。
+    → ランプが見えたところから1秒おきに LAMP_FRAMES 枚だけ撮って、裏で読む。そのあとは読まない
+    (大きさが変わる・やられて×が付く。開始15秒でもう×の人がいる。読めなかったブキはリザルト表で分かる)。
+    開始の画面を見逃したときも同じ (たいてい開始直後なので)。途中で大きさが変わっていたら、合わない絵は自信が足りず数えない
   - 自信のある読み (1位と2位の差が GAP 以上) だけを数えて、ランプごとに多数決
   - ホコを持っている人のランプ (金色の魚) と、やられて×が付いたランプは読まない
 試合が終わったら:
@@ -34,13 +36,11 @@ CY, HW = 92, 50
 # 大きさ 1 倍のときの、ランプごとの絵の中心の横ずれ (録画4本の自動合わせと手合わせで確認)
 DXL = [-0.5, 0.1, 1.8, 2.2, -2.2, -1.3, 0.0, 0.6]
 DY = 0.3
-SIZES = (87, 88)          # 1 倍のときの絵の大きさ (87.4)
+LAMP_PX = 88.0            # 1 倍のとき、Sendou の絵 (256px) が画面で何 px になるか (12/11 に録画7本の試合開始直後で測った中央値 87.4〜88.4)
+SIZES = (88,)             # お手本の枠の大きさ。絵は LAMP_PX ちょうどに縮めて、この枠の真ん中に置く (残りは透明)
 HX, HY = 3, 4             # 決まった大きさで読むときに探すずれ (縦は録画ごとのずれ用)
-FREE_SIZES = range(78, 99)
-FREE_K = 30               # 大きさも探すとき、ほかの大きさでも比べる上位の数
-TMPL_CACHE = 1200          # 覚えておく縮小した絵の数 (1つ 約0.1MB。決まった大きさの 174種×4 は入る)
-TOP_K = 12                # 2段階で読むとき、細かく比べ直す上位の数
-FREE_HX = 12
+TMPL_CACHE = 400           # 覚えておく縮小した絵の数の上限 (1つ 約0.1MB。177種 + スコープの組 しか使わない)
+SUPER = 4                 # 縮めるとき、いったんこの倍の細かさで描いてから縮める (なめらかに縮めるため)
 HALF = 66
 GAP = 2.0                 # 1位と2位の差 (色の差の単位) がこれ以上の読みだけ数える
 MIN_SCORE = -60.0         # 1位でもこれより合っていなければ数えない (×や別の絵。画質の悪い録画は -50 ぐらいでも正しい)
@@ -49,8 +49,8 @@ HOKO_SCORE = -30.0
 SCOPED = dict(SCOPE_PAIRS)
 DARK_V = 0.75   # 地の色の明るさのこれ未満を「暗い」とする
 DARK_MIN = 0.15  # スコープの場所のうち暗い画素がこれ以上ならスコープ付き (録画で スコープ 0.2〜1.0 / 無印 0〜0.1)
-SOFT_MIN = 5              # 開始直後の「差が小さい1位」を使うのに必要な回数
-START_SEC = 10.0          # 試合開始 (試合の画面を最初に見た時刻) からこの秒数は決まった大きさで読む (録画4本で 330/330 正解)
+SOFT_MIN = 2              # 「差が小さい1位」を使うのに必要な回数 (LAMP_FRAMES 枚のうち)
+LAMP_FRAMES = 3           # ランプが見えたところから、1秒おきに読む枚数
 SENDOU = ROOT / "library" / "sendou"
 
 
@@ -105,12 +105,19 @@ class LampReader:
             self.hoko_t = None
 
     def tmpl(self, label: str, S: int):
-        """ブキの絵を S×S にしたもの (絵, 3色ぶんの形, 形, 形の画素数)。
+        """ブキの絵を LAMP_PX ちょうどの大きさに縮めて、S×S の枠の真ん中に置いたもの (絵, 3色ぶんの形, 形, 形の画素数)。
+        cv2.resize は「何 px にするか」を整数でしか決められないので、絵の中身の縮め具合を直接決めて描く。
         作るのは軽いが何度も使うので覚えておく。覚えすぎないよう TMPL_CACHE 個までにして、古いものから忘れる"""
         k = (label, S)
         got = self._t.get(k)
         if got is None:
-            a = cv2.resize(self.arts[label].astype(np.float32), (S, S), interpolation=cv2.INTER_AREA)
+            art = self.arts[label].astype(np.float32)
+            big = S * SUPER
+            z = LAMP_PX * SUPER / art.shape[1]  # 縮め具合 (k は覚える所の名札なので別の名前にする)
+            c = (big - 1) / 2 - (art.shape[1] - 1) / 2 * z  # 絵の真ん中を枠の真ん中に
+            M = np.float32([[z, 0, c], [0, z, c]])
+            a = cv2.warpAffine(art, M, (big, big), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            a = cv2.resize(a, (S, S), interpolation=cv2.INTER_AREA)
             t = (a[..., :3] * (a[..., 3:] / 255)).astype(np.float32)
             w = (a[..., 3] > 100).astype(np.float32)
             got = (t, w, float(w.sum()))
@@ -186,13 +193,13 @@ class LampReader:
             self._t[k] = cv2.morphologyEx(D, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)) > 0
         return self._t[k]
 
-    def scope_pick(self, f, i, plain: str, scoped: str, free: bool = False) -> str | None:
+    def scope_pick(self, f, i, plain: str, scoped: str) -> str | None:
         """スコープの有る無しの組の決選投票: スコープの場所に、チームの色よりはっきり暗い画素 (黒いスコープ) があるか"""
         R = self.region(f, i)
         if R is None:
             return None
         reg, L, E = R[0], R[1], R[2]
-        best = min(self._place(R, scoped, S, FREE_HX if free else HX, HY) + (S,) for S in (FREE_SIZES if free else SIZES))
+        best = min(self._place(R, scoped, S, HX, HY) + (S,) for S in SIZES)
         _, x, y, S = best
         core = self._scope_mask(plain, scoped, S)
         ws = self.tmpl(scoped, S)[2]
@@ -219,24 +226,13 @@ class LampReader:
         a = np.nan_to_num(cv2.matchTemplate(reg[p - HY:p + 120 + HY, p - HY:p + 120 + HY], self.hoko_t, cv2.TM_SQDIFF, mask=self.hoko_w), nan=1e18, posinf=1e18)
         return -float(np.sqrt(a.min() / (3 * self.hoko_n))) > HOKO_SCORE
 
-    def read(self, f, i, free: bool = False) -> list[tuple[str, float]]:
-        """ランプ i の読み (合う順)。読めないとき (チーム色が無い・ホコ) は []
-        free=False: 決まった大きさ / free=True: 大きさも探す (列が大きく・小さくなっているとき)"""
+    def read(self, f, i) -> list[tuple[str, float]]:
+        """ランプ i の読み (合う順)。読めないとき (チーム色が無い・ホコ) は []。決まった大きさ (開始直後の大きさ) で読む"""
         R = self.region(f, i)
         if R is None or self.is_hoko(R):
             return []
         labels = list(self.arts)
-        if not free:
-            # 2段階: まず1つの大きさで全部のブキと比べ、上位だけをほかの大きさでも比べる (使うのは上位3つだけ。半分ほどの手間)
-            s1 = {l: self._score(R, l, SIZES[0], HX, HY) for l in labels}
-            top = sorted(s1, key=lambda l: -s1[l])[:TOP_K]
-            sc = {l: max([s1[l]] + [self._score(R, l, S, HX, HY) for S in SIZES[1:]]) for l in top}
-        else:
-            s0 = {l: self._score(R, l, 87, FREE_HX, HY) for l in labels}  # まず真ん中の大きさだけで全部
-            near = sorted(s0, key=lambda l: -s0[l])[:FREE_K]
-            s1 = {l: max(s0[l], *(self._score(R, l, S, FREE_HX, HY) for S in (81, 94))) for l in near}
-            top = sorted(s1, key=lambda l: -s1[l])[:8]
-            sc = {l: max(self._score(R, l, S, FREE_HX, HY) for S in FREE_SIZES) for l in top}
+        sc = {l: max(self._score(R, l, S, HX, HY) for S in SIZES) for l in labels}
         return sorted(sc.items(), key=lambda kv: -kv[1])
 
 
@@ -246,10 +242,10 @@ class LampLog:
 
     def __init__(self, fresh: bool = True):
         # fresh: 開始の画面を見てから読み始めた (= 最初に見た試合の画面が本当の開始直後)。
-        # 途中から見始めたときは、ランプの大きさがもう変わっているかもしれないので、はじめから大きさも探す
+        # (開始の画面を見逃したときは、途中から見始めたかもしれない。それでも最初の LAMP_FRAMES 枚は読む)
         self.fresh = fresh
         self.votes = [Counter() for _ in range(8)]
-        # 開始 START_SEC 秒の、差が小さくても1位だった読み (デコと無印など、小さな印だけ違う組は差が付きにくい)
+        # 差が小さくても1位だった読み (デコと無印など、小さな印だけ違う組は差が付きにくい)
         self.soft = [Counter() for _ in range(8)]
         self.n = [0] * 8
         self.frames = 0
@@ -265,18 +261,24 @@ class LampLog:
     def decided(self, i) -> bool:
         if self.votes[i] and self.votes[i].most_common(1)[0][1] >= 2:
             return True
-        # 開始直後に同じ1位が続いた (差は小さい) → あとの大きさの変わったランプより、こちらを信じる
+        # 開始直後に同じ1位が続いた (差は小さい) → それを使う
         return not self.votes[i] and self.best(i) is not None
 
-    def add(self, reader: LampReader, f, now: float, every: float = 1.0, late_every: float = 3.0, max_frames: int = 80):
-        if self.frames >= max_frames:
-            return
-        late = not self.fresh or (self.t0 is not None and now - self.t0 > START_SEC)
-        if late and all(self.decided(i) for i in range(8)):
-            return
-        # 開始 START_SEC 秒のコマは、読んでいる途中でも飛ばさずに取っておいて全部読む
-        # (ランプの大きさが決まっているのはこの間だけ。PC が遅くても、あとからでも読めば同じ結果になる)
-        if (late and self._busy) or now - self.last < (late_every if late else every):
+    def unanimous(self, i) -> str | None:
+        """撮ったコマのすべてで、自信のある同じ読みだったブキ (リザルト表を上書きしてよいほど確か)"""
+        with self._lock:
+            v = self.votes[i]
+            if len(v) == 1 and self.soft[i] == v:
+                w, k = next(iter(v.items()))
+                if k >= max(2, self.frames):
+                    return w
+        return None
+
+    def add(self, reader: LampReader, f, now: float, every: float = 1.0, idle_every: float = 3.0):
+        # ランプが見えたところから LAMP_FRAMES 枚だけ読む (ランプの大きさが決まっているのは開始直後だけ)。
+        # そのあとも、試合の画面を見ている時刻 (seen_at) だけは数える
+        late = self.frames >= LAMP_FRAMES
+        if now - self.last < (idle_every if late else every):
             return
         self.last = now
         if not in_match(f):
@@ -284,9 +286,12 @@ class LampLog:
         self.seen_at = now
         if self.t0 is None:
             self.t0 = now
+        if late:
+            return
         self.frames += 1
+        # 読んでいる途中でも飛ばさずに取っておいて全部読む (PC が遅くても、あとからでも読めば同じ結果になる)
         with self._lock:
-            self._queue.append((f.copy(), late))
+            self._queue.append(f.copy())
             if self._busy:
                 return
             self._busy = True
@@ -296,30 +301,27 @@ class LampLog:
         while True:
             with self._lock:
                 if not self._queue:
+                    if self.frames >= LAMP_FRAMES:
+                        reader._t.clear()  # この試合のランプは読み終えた → 縮めた絵 (約20MB) は次の試合まで要らない
                     self._busy = False
                     return
-                f, late = self._queue.pop(0)
-            self._read(reader, f, late)
+                f = self._queue.pop(0)
+            self._read(reader, f)
 
-    def _read(self, reader: LampReader, f, late: bool):
+    def _read(self, reader: LampReader, f):
         got = 0
         try:
             for i in range(8):
-                if late and self.decided(i):
-                    continue
-                if late and not lamp_alive(f, i):
-                    continue  # やられて×が付いている (開始直後はまだ誰もやられていないので、色の暗いブキの絵でも読む)
-                rk = reader.read(f, i, free=late)
+                rk = reader.read(f, i)
                 if len(rk) < 2 or rk[0][1] < MIN_SCORE:
                     continue
                 if PARTNER.get(rk[0][0]) == rk[1][0]:
                     # スコープの有る無しの組が1位・2位 → スコープが見えるかで決める
                     plain, scoped = (rk[0][0], rk[1][0]) if rk[0][0] in SCOPED else (rk[1][0], rk[0][0])
-                    if reader.scope_pick(f, i, plain, scoped, free=late) == rk[1][0]:
+                    if reader.scope_pick(f, i, plain, scoped) == rk[1][0]:
                         rk = [rk[1], rk[0]] + rk[2:]
-                if not late:
-                    with self._lock:
-                        self.soft[i][rk[0][0]] += 1
+                with self._lock:
+                    self.soft[i][rk[0][0]] += 1
                 # スコープの有る無しの組 (リッター4K と 4Kスコープ など) はランプでは見分けにくいので、3位との差で自信を見る
                 second = 2 if PARTNER.get(rk[0][0]) == rk[1][0] and len(rk) > 2 else 1
                 if rk[0][1] - rk[second][1] < GAP:
@@ -379,6 +381,20 @@ def resolve(match: dict, log: LampLog | None, self_weapon: str | None = None, us
         for k in keys:  # リザルト表で読めなかったブキは「?」で入っている → 空欄として、ランプの読みで埋める
             if match.get(k) == "?":
                 match[k] = None
+        # スコープの有る無しの組 (リッター4K と 4Kスコープ など) は、リザルト表の小さな絵 (背景が黒っぽい) より
+        # ランプ (チームの色の上なので黒いスコープがはっきり見える) を信じる。
+        # 表では組の片方なのに、このチームのランプで相方に決まっていたら、ランプのほうにする (自分のブキは成績の画面の字なので変えない)。
+        # ただし撮ったコマすべてで同じ読みのときだけ (コラボの組はスコープが黒くなく、コマごとに読みが割れることがある)
+        sure = Counter(w for w in (log.unanimous(i) for i in lamps) if w)
+        for k in keys:
+            w = match.get(k)
+            if k == "weapon" or w not in PARTNER:
+                continue
+            p = PARTNER[w]
+            table = Counter(match.get(x) for x in keys)
+            if sure[p] > table[p] and sure[w] < table[w]:
+                match[k] = p
+                notes.append(f"{name}の {w} を、イカランプで見えたスコープの有る無しに合わせて {p} にしました")
         have = [match.get(k) for k in keys]
         known = [w for w in have if w]
         if name == "味方" and known == [have[0]] and (have[0] in preds or len(preds) == 3):
